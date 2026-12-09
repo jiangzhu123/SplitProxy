@@ -1,0 +1,12 @@
+# macOS & Editor
+.DS_Store
+*.swp
+*~
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Build output & bundled third-party mihomo binary (>50MB)
+build/
+Resources/bin/mihomo

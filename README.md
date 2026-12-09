@@ -1,0 +1,81 @@
+# SplitProxy
+
+面向 macOS 的原生分流代理客户端，基于 **AppKit + WKWebView + Mihomo (Clash Meta)** 构建。采用用户态（零管理员提权、无 TUN 虚拟网卡）架构，支持按应用进程精细分流与企业 VPN 和谐共存。
+
+---
+
+## 核心特性
+
+- **原生 macOS 体验**：Cocoa 状态栏快速切换出口节点/路由模式、`NSVisualEffectView` 边栏毛玻璃、深浅色自适应主题、支持双击或拖拽 `.yaml` / `.yml` 导入。
+- **四种代理模式**：
+  - **应用白名单 (`whitelist`)**：仅已勾选应用与终端代理端口走代理出口，其余应用直连，最适合办公与内网共存场景。
+  - **智能分流 (`smart`)**：本地回环、私网保留网段、旁路域名与常见国内域名直连，海外与未匹配流量走代理。
+  - **全局代理 (`global`)**：除本地回环、私网地址与旁路域名外，其余经过代理端口的流量全部走 `代理出口`。
+  - **全局直连 (`direct`)**：所有流量直接连接，保留配置与节点列表状态。
+- **完整 Clash 常见能力**：
+  - 策略组：`代理出口`（手动主选择）、`故障转移`（Fallback）、`自动优选`（URL-Test）及按地区聚合的自动测速组。
+  - 自定义分流规则：支持 `DOMAIN-SUFFIX`、`DOMAIN`、`DOMAIN-KEYWORD`、`IP-CIDR` / `IP-CIDR6` 映射到 `PROXY` / `DIRECT` / `REJECT`，内置本地与私网基线，并自动将「偏好设置 → 系统代理旁路域名」同步为直连规则与 DNS 策略。
+  - 订阅管理：支持 Clash YAML/Base64 订阅链接、节点分享链接、本地文件拖拽及只读同步本地 Shadowrocket 订阅；支持 `Subscription-Userinfo` 流量/到期显示与定时后台自动更新。
+  - 节点收藏、批量/单节点延迟测速、实时连接监控、内核运行日志筛选、Allow LAN 局域网共享及脱敏配置备份导出。
+
+---
+
+## 架构概览
+
+| 组件 | 路径 | 职责 |
+|---|---|---|
+| 原生外壳与菜单栏 | `Sources/main.swift` | Cocoa 状态栏菜单、主窗口生命周期、子进程托管、登录时启动 |
+| 面板与配置服务 | `Resources/backend/server.py` | 订阅/节点解析、配置校验 (`mihomo -t`)、热重载调度、macOS 系统代理控制 |
+| 前端控制面板 | `Resources/ui/index.html` | 原生风格 8 视图控制面板（含内置「帮助文档」） |
+| 代理内核 | `Resources/bin/mihomo` (构建时打包) | 本地混合监听端口（默认 `7897`）、独立终端端口（默认 `7898`）与内部控制端（`9097`） |
+
+运行时数据保存在当前用户的应用支持目录：
+
+```text
+~/Library/Application Support/SplitProxy/
+├── app-whitelist.json     # 应用白名单列表
+├── custom-rules.json      # 自定义分流规则
+├── settings.json          # 端口、路由模式、DNS、旁路域名等偏好设置
+├── runtime.yaml           # 动态生成的 Mihomo 运行时配置
+├── mihomo.log             # 内核运行日志
+└── profiles/              # 已导入的订阅配置索引与节点缓存
+```
+
+---
+
+## 构建与安装
+
+系统要求：**macOS 13.0+ (Apple Silicon)**、Xcode Command Line Tools（`swiftc`）及可执行的 `mihomo`（Mihomo / Clash Meta）二进制。
+
+```bash
+# 如 mihomo 不在默认探测路径，可通过环境变量指定
+export MIHOMO_SRC="/path/to/mihomo"
+
+# 编译并签名生成 build/SplitProxy.app
+./build.sh
+
+# 安装到 /Applications
+ditto build/SplitProxy.app /Applications/SplitProxy.app
+```
+
+---
+
+## 键盘快捷键
+
+| 快捷键 | 功能 |
+|---|---|
+| `⌘1` ~ `⌘6` | 依次切换：应用代理 / 节点选择 / 分流规则 / 订阅配置 / 连接监控 / 运行日志 |
+| `⌘,` | 打开偏好设置 |
+| `⌘/` | 打开内置帮助文档 |
+| `⌘F` | 聚焦当前页面搜索框 |
+| `⌘S` | 保存白名单或偏好设置更改 |
+| `⌘I` | 打开导入配置弹窗 |
+| `Esc` | 关闭当前弹窗 |
+
+---
+
+## 隐私与安全说明
+
+1. 应用与内核均以当前普通用户权限运行，不申请管理员提权，不安装系统网络扩展或虚拟网卡。
+2. 订阅配置与运行时文件均以 `0700` / `0600` 权限仅保存在本地应用支持目录中。
+3. 执行 **偏好设置 → 导出配置备份** 时，会自动过滤订阅 URL 与节点凭据，仅导出规则、白名单与常规设置结构。
