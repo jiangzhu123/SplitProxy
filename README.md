@@ -43,7 +43,24 @@
 
 ---
 
-## 构建与安装
+## 下载与安装（面向技术用户）
+
+### 环境要求
+- **macOS 13.0+（Apple Silicon / M 系列芯片）**
+- 已安装 **Xcode Command Line Tools**（提供 `/usr/bin/python3` 运行环境；若未安装，可执行 `xcode-select --install`）
+
+### 安装 `.dmg` 成品包
+1. 下载 `SplitProxy-vX.Y.Z-arm64.dmg` 并双击打开，将 `SplitProxy.app` 拖入右侧 `Applications` 文件夹。
+2. 因应用使用本地 Ad-Hoc 签名且未经过 Apple 公证，首次从网络下载安装时需执行一次以下命令移除隔离属性后再打开：
+   ```bash
+   xattr -cr /Applications/SplitProxy.app
+   open -a SplitProxy
+   ```
+3. 启动后进入 **「订阅配置 → + 导入配置」** 导入你自己的订阅链接、YAML 或节点链接；开启左下角 **「系统代理」** 会自动识别当前活跃物理网口（支持 Wi-Fi 与 USB/有线以太网）。
+
+---
+
+## 从源码构建与打包
 
 系统要求：**macOS 13.0+ (Apple Silicon)**、Xcode Command Line Tools（`swiftc`）及可执行的 `mihomo`（Mihomo / Clash Meta）二进制。
 
@@ -54,7 +71,10 @@ export MIHOMO_SRC="/path/to/mihomo"
 # 编译并签名生成 build/SplitProxy.app
 ./build.sh
 
-# 安装到 /Applications
+# 打包带 Applications 快捷方式的 DMG 安装镜像（输出至 dist/）
+./package-dmg.sh
+
+# 安装到本机 /Applications
 ditto build/SplitProxy.app /Applications/SplitProxy.app
 ```
 

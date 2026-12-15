@@ -295,12 +295,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 item.state = (k == mode) ? .on : .off
             }
         }
-        sysProxyMenuItem.title = "系统代理 (127.0.0.1:\(currentMixedPort))"
-
-        if let st = getJSON(path: "/api/sysproxy")?["sysproxy"] as? [String: Any],
-           let enabled = st["enabled"] as? Bool {
-            sysProxyMenuItem.state = enabled ? .on : .off
+        var sysSvc = ""
+        if let st = getJSON(path: "/api/sysproxy")?["sysproxy"] as? [String: Any] {
+            if let enabled = st["enabled"] as? Bool {
+                sysProxyMenuItem.state = enabled ? .on : .off
+            }
+            if let svc = st["service"] as? String, !svc.isEmpty {
+                sysSvc = svc
+            }
         }
+        sysProxyMenuItem.title = sysSvc.isEmpty
+            ? "系统代理 (127.0.0.1:\(currentMixedPort))"
+            : "系统代理 · \(sysSvc) (127.0.0.1:\(currentMixedPort))"
 
         if let proxiesResp = getJSON(path: "/api/mihomo/proxies")?["proxies"] as? [String: Any],
            let main = proxiesResp[mainProxyGroup] as? [String: Any],
@@ -495,25 +501,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return mp
     }
 
-    private func disableSysproxyIfOwned() {
-        let mixedPort = readMixedPortFromDisk()
+    private func listActivePhysicalServices() -> [String] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        p.arguments = ["-listnetworkserviceorder"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        try? p.run()
+        p.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        var services: [String] = []
+        var pendingService: String?
+        for rawLine in out.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("(*)") {
+                pendingService = nil
+                continue
+            }
+            if line.hasPrefix("("), !line.hasPrefix("(Hardware Port:"),
+               let closeIdx = line.firstIndex(of: ")") {
+                let prefix = line[line.index(after: line.startIndex)..<closeIdx]
+                if !prefix.isEmpty, prefix.allSatisfy(\.isNumber) {
+                    pendingService = line[line.index(after: closeIdx)...].trimmingCharacters(in: .whitespaces)
+                    continue
+                }
+            }
+            if line.hasPrefix("(Hardware Port:"), let svc = pendingService,
+               let range = line.range(of: "Device:") {
+                let devPart = line[range.upperBound...].replacingOccurrences(of: ")", with: "").trimmingCharacters(in: .whitespaces)
+                if !devPart.isEmpty && !devPart.hasPrefix("utun") {
+                    services.append(svc)
+                }
+                pendingService = nil
+            }
+        }
+        return services.isEmpty ? ["Wi-Fi"] : services
+    }
+
+    private func ownsSysproxy(flag: String, service: String, mixedPort: Int) -> Bool {
         let check = Process()
         check.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        check.arguments = ["-getwebproxy", "Wi-Fi"]
+        check.arguments = [flag, service]
         let pipe = Pipe()
         check.standardOutput = pipe
         try? check.run()
         check.waitUntilExit()
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let ownsProxy = out.contains("Enabled: Yes") && out.contains("Server: 127.0.0.1") && out.contains("Port: \(mixedPort)")
-        guard ownsProxy else { return }
+        return out.contains("Enabled: Yes") && out.contains("Server: 127.0.0.1") && out.contains("Port: \(mixedPort)")
+    }
 
-        for flag in ["-setwebproxystate", "-setsecurewebproxystate"] {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            p.arguments = [flag, "Wi-Fi", "off"]
-            try? p.run()
-            p.waitUntilExit()
+    private func disableSysproxyIfOwned() {
+        let mixedPort = readMixedPortFromDisk()
+        for service in listActivePhysicalServices() {
+            let ownsAny = ["-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy"].contains {
+                ownsSysproxy(flag: $0, service: service, mixedPort: mixedPort)
+            }
+            guard ownsAny else { continue }
+            for flag in ["-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"] {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+                p.arguments = [flag, service, "off"]
+                try? p.run()
+                p.waitUntilExit()
+            }
         }
     }
 

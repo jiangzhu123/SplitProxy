@@ -22,7 +22,7 @@ from pathlib import Path
 HOST = "127.0.0.1"
 PORT = 9098
 MIHOMO_API = "http://127.0.0.1:9097"
-WIFI_SERVICE = "Wi-Fi"
+DEFAULT_NET_SERVICE = "Wi-Fi"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("SPLITPROXY_DATA_DIR") or (Path.home() / "Library" / "Application Support" / "SplitProxy"))
@@ -108,7 +108,7 @@ DEFAULT_SETTINGS = {
     "cliPort": 7898,
     "allowLan": False,
     "logLevel": "info",
-    "testUrl": "https://www.gstatic.com/generate_204",
+    "testUrl": "http://cp.cloudflare.com/generate_204",
     "testTimeout": 3000,
     "autoUpdateHours": 0,
     "dnsServers": ["223.5.5.5", "119.29.29.29"],
@@ -618,6 +618,8 @@ def extract_shadowrocket_nodes(sub_title):
             if obfs in ("http", "tls") and obfs_host:
                 entry["plugin"] = "obfs"
                 entry["plugin-opts"] = {"mode": obfs, "host": obfs_host}
+            if n.get("tfo"):
+                entry["tfo"] = True
             converted.append(entry)
         elif t == "AnyTLS":
             entry = {
@@ -632,6 +634,8 @@ def extract_shadowrocket_nodes(sub_title):
                 entry["sni"] = str(n["peer"])
             if n.get("allowInsecure"):
                 entry["skip-cert-verify"] = True
+            if n.get("tfo"):
+                entry["tfo"] = True
             converted.append(entry)
         elif t == "Hysteria2":
             entry = {
@@ -645,6 +649,8 @@ def extract_shadowrocket_nodes(sub_title):
                 entry["sni"] = str(n["peer"])
             if n.get("allowInsecure"):
                 entry["skip-cert-verify"] = True
+            if n.get("tfo"):
+                entry["tfo"] = True
             converted.append(entry)
         elif t == "VLESS":
             entry = {
@@ -667,6 +673,8 @@ def extract_shadowrocket_nodes(sub_title):
                 }
             if n.get("allowInsecure"):
                 entry["skip-cert-verify"] = True
+            if n.get("tfo"):
+                entry["tfo"] = True
             converted.append(entry)
     return deduplicate_nodes(converted)
 
@@ -911,6 +919,8 @@ def build_rules(apps, settings=None, custom_rules=None):
         rules.append(f"PROCESS-PATH-REGEX,^{re.escape(app)}/,{MAIN_GROUP}")
         if app == "/Applications/ChatGPT.app":
             rules.append(f"PROCESS-NAME,ChatGPT for Chrome,{MAIN_GROUP}")
+            rules.append(f"PROCESS-NAME,codex,{MAIN_GROUP}")
+            rules.append(f"PROCESS-NAME,SkyComputerUseService,{MAIN_GROUP}")
         if app == "/Applications/Antigravity.app":
             rules.append(f"PROCESS-NAME,agy,{MAIN_GROUP}")
 
@@ -929,7 +939,7 @@ def build_rules(apps, settings=None, custom_rules=None):
 
 def build_proxy_groups(proxies, settings=None):
     st = settings or load_settings()
-    test_url = st.get("testUrl") or "https://www.gstatic.com/generate_204"
+    test_url = st.get("testUrl") or "http://cp.cloudflare.com/generate_204"
     all_names = [p["name"] for p in proxies]
     pick = lambda kws: [n for n in all_names if any(k in n for k in kws)]
     sg = pick(("🇸🇬", "新加坡", "SG"))
@@ -1038,6 +1048,7 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
     dns_cfg = {
         "enable": True,
         "enhanced-mode": "redir-host",
+        "cache-algorithm": "arc",
         "ipv6": False,
         "proxy-server-nameserver": dns_list,
         "nameserver": dns_list,
@@ -1057,13 +1068,18 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
         "bind-address": bind_addr,
         "mode": "rule",
         "find-process-mode": "always",
+        "tcp-concurrent": True,
+        "unified-delay": True,
+        "keep-alive-idle": 600,
+        "keep-alive-interval": 30,
+        "global-client-fingerprint": "chrome",
         "external-controller": "127.0.0.1:9097",
         "listeners": [{"name": "cli-mixed", "type": "mixed", "port": int(st["cliPort"]), "listen": bind_addr}],
         "tun": {"enable": False, "auto-route": False, "auto-detect-interface": False},
         "dns": dns_cfg,
         "geo-auto-update": False,
         "log-level": st.get("logLevel", "info"),
-        "ipv6": True,
+        "ipv6": False,
         "proxies": proxies,
         "proxy-groups": build_proxy_groups(proxies, settings=st),
         "rules": build_rules(apps, settings=st, custom_rules=crules),
@@ -1172,36 +1188,117 @@ def fetch_subscription_url(url, user_agent="clash-verge/v2.5.10", use_proxy=Fals
     return raw, userinfo
 
 
+def list_physical_network_services():
+    try:
+        res = subprocess.run(["/usr/sbin/networksetup", "-listnetworkserviceorder"], capture_output=True, text=True, timeout=5)
+        out = res.stdout if res.returncode == 0 else ""
+    except Exception:
+        return []
+    services = []
+    pending_svc = None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("(*)"):
+            pending_svc = None
+            continue
+        m_svc = re.match(r"^\(\d+\)\s+(.+)$", s)
+        if m_svc:
+            pending_svc = m_svc.group(1).strip()
+            continue
+        m_dev = re.match(r"^\(Hardware Port:.*?,\s*Device:\s*(.*?)\)$", s)
+        if m_dev and pending_svc:
+            dev = m_dev.group(1).strip()
+            if dev and not dev.startswith("utun"):
+                services.append((pending_svc, dev))
+            pending_svc = None
+    return services
+
+
+def detect_active_network_service():
+    services = list_physical_network_services()
+    if not services:
+        return DEFAULT_NET_SERVICE
+    try:
+        route = subprocess.run(["/sbin/route", "-n", "get", "default"], capture_output=True, text=True, timeout=3)
+        if route.returncode == 0:
+            m = re.search(r"^\s*interface:\s*(\S+)", route.stdout, re.MULTILINE)
+            if m:
+                iface = m.group(1).strip()
+                matched = next((svc for svc, dev in services if dev == iface), None)
+                if matched:
+                    return matched
+    except Exception:
+        pass
+    for svc, dev in services:
+        if dev.startswith("en"):
+            try:
+                ip = subprocess.run(["/usr/sbin/ipconfig", "getifaddr", dev], capture_output=True, text=True, timeout=2)
+                if ip.returncode == 0 and ip.stdout.strip():
+                    return svc
+            except Exception:
+                pass
+    for svc, _ in services:
+        if svc == DEFAULT_NET_SERVICE:
+            return svc
+    return services[0][0]
+
+
+def _query_proxy_dict(flag, service):
+    res = subprocess.run(["/usr/sbin/networksetup", flag, service], capture_output=True, text=True, timeout=5)
+    return dict((k.strip(), v.strip()) for line in res.stdout.splitlines() if ":" in line for k, v in [line.split(":", 1)])
+
+
+def _owns_proxy(proxy_dict, expected_port):
+    return (
+        proxy_dict.get("Enabled") == "Yes"
+        and proxy_dict.get("Server") == "127.0.0.1"
+        and proxy_dict.get("Port") == expected_port
+    )
+
+
 def get_sysproxy_status():
     st = load_settings()
     expected_port = str(int(st["mixedPort"]))
-    res = subprocess.run(["/usr/sbin/networksetup", "-getwebproxy", WIFI_SERVICE], capture_output=True, text=True, timeout=5)
-    sres = subprocess.run(["/usr/sbin/networksetup", "-getsecurewebproxy", WIFI_SERVICE], capture_output=True, text=True, timeout=5)
-    parse = lambda out: dict((k.strip(), v.strip()) for line in out.splitlines() if ":" in line for k, v in [line.split(":", 1)])
-    w, s = parse(res.stdout), parse(sres.stdout)
-    on = w.get("Enabled") == "Yes" and w.get("Server") == "127.0.0.1" and w.get("Port") == expected_port and s.get("Enabled") == "Yes" and s.get("Server") == "127.0.0.1" and s.get("Port") == expected_port
-    return {"enabled": on, "service": WIFI_SERVICE, "server": w.get("Server", ""), "port": w.get("Port", ""), "expectedPort": expected_port}
+    svc = detect_active_network_service()
+    w = _query_proxy_dict("-getwebproxy", svc)
+    s = _query_proxy_dict("-getsecurewebproxy", svc)
+    k = _query_proxy_dict("-getsocksfirewallproxy", svc)
+    on = _owns_proxy(w, expected_port) and _owns_proxy(s, expected_port)
+    socks_on = _owns_proxy(k, expected_port)
+    return {"enabled": on, "socksEnabled": socks_on, "service": svc, "server": w.get("Server", ""), "port": w.get("Port", ""), "expectedPort": expected_port}
 
 
 def set_sysproxy(enabled):
     st = load_settings()
     port_str = str(int(st["mixedPort"]))
     bypass = st.get("bypassDomains") or DEFAULT_BYPASS_DOMAINS
+    active_svc = detect_active_network_service()
     if enabled:
         cmds = [
-            ["/usr/sbin/networksetup", "-setwebproxy", WIFI_SERVICE, "127.0.0.1", port_str],
-            ["/usr/sbin/networksetup", "-setsecurewebproxy", WIFI_SERVICE, "127.0.0.1", port_str],
-            ["/usr/sbin/networksetup", "-setproxybypassdomains", WIFI_SERVICE, *bypass],
+            ["/usr/sbin/networksetup", "-setwebproxy", active_svc, "127.0.0.1", port_str],
+            ["/usr/sbin/networksetup", "-setsecurewebproxy", active_svc, "127.0.0.1", port_str],
+            ["/usr/sbin/networksetup", "-setsocksfirewallproxy", active_svc, "127.0.0.1", port_str],
+            ["/usr/sbin/networksetup", "-setproxybypassdomains", active_svc, *bypass],
         ]
+        for cmd in cmds:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or proc.stdout or "networksetup failed").strip())
     else:
-        cmds = [
-            ["/usr/sbin/networksetup", "-setwebproxystate", WIFI_SERVICE, "off"],
-            ["/usr/sbin/networksetup", "-setsecurewebproxystate", WIFI_SERVICE, "off"],
-        ]
-    for cmd in cmds:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
-        if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or proc.stdout or "networksetup failed").strip())
+        targets = [active_svc]
+        for svc, _ in list_physical_network_services():
+            if svc in targets:
+                continue
+            if any(
+                _owns_proxy(_query_proxy_dict(flag, svc), port_str)
+                for flag in ("-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy")
+            ):
+                targets.append(svc)
+        for svc in targets:
+            for flag in ("-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"):
+                proc = subprocess.run(["/usr/sbin/networksetup", flag, svc, "off"], capture_output=True, text=True, timeout=8)
+                if proc.returncode != 0:
+                    raise RuntimeError((proc.stderr or proc.stdout or "networksetup failed").strip())
     return get_sysproxy_status()
 
 

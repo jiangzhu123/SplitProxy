@@ -9,4 +9,5 @@ __pycache__/
 
 # Build output & bundled third-party mihomo binary (>50MB)
 build/
+dist/
 Resources/bin/mihomo
