@@ -108,7 +108,7 @@ DEFAULT_SETTINGS = {
     "cliPort": 7898,
     "allowLan": False,
     "logLevel": "info",
-    "testUrl": "http://cp.cloudflare.com/generate_204",
+    "testUrl": "https://cp.cloudflare.com/generate_204",
     "testTimeout": 3000,
     "autoUpdateHours": 0,
     "dnsServers": ["223.5.5.5", "119.29.29.29"],
@@ -939,7 +939,7 @@ def build_rules(apps, settings=None, custom_rules=None):
 
 def build_proxy_groups(proxies, settings=None):
     st = settings or load_settings()
-    test_url = st.get("testUrl") or "http://cp.cloudflare.com/generate_204"
+    test_url = st.get("testUrl") or "https://cp.cloudflare.com/generate_204"
     all_names = [p["name"] for p in proxies]
     pick = lambda kws: [n for n in all_names if any(k in n for k in kws)]
     sg = pick(("🇸🇬", "新加坡", "SG"))
@@ -1070,8 +1070,8 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
         "find-process-mode": "always",
         "tcp-concurrent": True,
         "unified-delay": True,
-        "keep-alive-idle": 600,
-        "keep-alive-interval": 30,
+        "keep-alive-idle": 15,
+        "keep-alive-interval": 15,
         "global-client-fingerprint": "chrome",
         "external-controller": "127.0.0.1:9097",
         "listeners": [{"name": "cli-mixed", "type": "mixed", "port": int(st["cliPort"]), "listen": bind_addr}],

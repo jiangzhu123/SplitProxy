@@ -1678,7 +1678,7 @@
       cliPort: 7898,
       allowLan: false,
       logLevel: "info",
-      testUrl: "http://cp.cloudflare.com/generate_204",
+      testUrl: "https://cp.cloudflare.com/generate_204",
       testTimeout: 3000,
       autoUpdateHours: 0,
       dnsServers: ["223.5.5.5", "119.29.29.29"],
@@ -2106,7 +2106,7 @@
     async function testDelay(name) {
       testingSet.add(name);
       try {
-        const testUrl = currentSettings.testUrl || "http://cp.cloudflare.com/generate_204";
+        const testUrl = currentSettings.testUrl || "https://cp.cloudflare.com/generate_204";
         const timeout = currentSettings.testTimeout || 3000;
         const url = `${MIHOMO_PREFIX}/proxies/${encodeURIComponent(name)}/delay?timeout=${encodeURIComponent(timeout)}&url=${encodeURIComponent(testUrl)}`;
         const res = await fetch(url);
@@ -2649,7 +2649,7 @@
       document.getElementById("setAllowLanSwitch").classList.toggle("on", allowLanDraft);
       document.getElementById("lanIpHint").textContent = allowLanDraft && lanIps.length ? `局域网地址：${lanIps.map(ip => `${ip}:${mp}`).join(" · ")}` : "仅本机 127.0.0.1";
       document.getElementById("setLogLevel").value = currentSettings.logLevel || "info";
-      document.getElementById("setTestUrl").value = currentSettings.testUrl || "http://cp.cloudflare.com/generate_204";
+      document.getElementById("setTestUrl").value = currentSettings.testUrl || "https://cp.cloudflare.com/generate_204";
       document.getElementById("setTestTimeout").value = currentSettings.testTimeout || 3000;
       document.getElementById("setAutoUpdateHours").value = String(currentSettings.autoUpdateHours || 0);
       document.getElementById("setDnsServers").value = (currentSettings.dnsServers || []).join(", ");
