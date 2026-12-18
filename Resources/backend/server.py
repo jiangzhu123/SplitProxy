@@ -9,6 +9,7 @@ import json
 import os
 import plistlib
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -33,6 +34,9 @@ WL_PATH = DATA_DIR / "app-whitelist.json"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 CUSTOM_RULES_PATH = DATA_DIR / "custom-rules.json"
 MIHOMO_LOG_PATH = DATA_DIR / "mihomo.log"
+ROUTER_CFG = DATA_DIR / "router.conf"
+ROUTER_SOCK = DATA_DIR / "router.sock"
+INTERNAL_PORT_BASE = 17897
 
 DEFAULT_MIHOMO_CANDIDATES = [
     os.environ.get("SPLITPROXY_MIHOMO_BIN", ""),
@@ -876,10 +880,93 @@ def extract_custom_bypass_domains(bypass_domains):
     return domains
 
 
+def compute_internal_ports(mixed_port, cli_port):
+    reserved = {int(mixed_port), int(cli_port), 9097, 9098}
+    ports = []
+    cand = INTERNAL_PORT_BASE
+    while len(ports) < 2 and cand <= 65535:
+        if cand not in reserved and cand not in ports:
+            ports.append(cand)
+        cand += 1
+    return ports[0], ports[1]
+
+
+def extra_proc_names_for_apps(apps):
+    names = []
+    app_set = set(apps or [])
+    if "/Applications/ChatGPT.app" in app_set:
+        names.extend(["ChatGPT for Chrome", "codex", "SkyComputerUseService", "SkydiveHelper", "Skydive"])
+    if "/Applications/Antigravity.app" in app_set:
+        names.append("agy")
+    return names
+
+
+def write_router_config(apps, settings):
+    st = settings or load_settings()
+    mixed_port = int(st.get("mixedPort", 7897))
+    cli_port = int(st.get("cliPort", 7898))
+    wl_proxy_port, wl_default_port = compute_internal_ports(mixed_port, cli_port)
+    lines = [
+        f"listen_port={mixed_port}",
+        f"allow_lan={1 if st.get('allowLan') else 0}",
+        f"proxy_port={wl_proxy_port}",
+        f"default_port={wl_default_port}",
+        f"mode={st.get('routingMode', 'whitelist')}",
+    ]
+    for app in apps or []:
+        clean_app = str(app).rstrip("/")
+        if clean_app:
+            lines.append(f"path_prefix={clean_app}/")
+    for pname in extra_proc_names_for_apps(apps):
+        lines.append(f"proc_name={pname}")
+
+    tmp_path = DATA_DIR / "router.conf.tmp"
+    tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, ROUTER_CFG)
+
+
+def notify_router_reload():
+    if not ROUTER_SOCK.exists():
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.5)
+            s.connect(str(ROUTER_SOCK))
+            s.sendall(b"RELOAD\n")
+            _ = s.recv(128)
+    except OSError:
+        pass
+
+
+def query_router_conns():
+    if not ROUTER_SOCK.exists():
+        return {}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(str(ROUTER_SOCK))
+            s.sendall(b"CONNS\n")
+            chunks = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def build_rules(apps, settings=None, custom_rules=None):
     st = settings or load_settings()
     mode = st.get("routingMode", "whitelist")
     cli_port = int(st.get("cliPort", 7898))
+    wl_proxy_port, _ = compute_internal_ports(int(st.get("mixedPort", 7897)), cli_port)
     crules = load_custom_rules() if custom_rules is None else custom_rules
     bypass_suffixes = extract_custom_bypass_domains(st.get("bypassDomains") or [])
 
@@ -915,14 +1002,7 @@ def build_rules(apps, settings=None, custom_rules=None):
         return rules
 
     rules.append(f"IN-PORT,{cli_port},{MAIN_GROUP}")
-    for app in apps:
-        rules.append(f"PROCESS-PATH-REGEX,^{re.escape(app)}/,{MAIN_GROUP}")
-        if app == "/Applications/ChatGPT.app":
-            rules.append(f"PROCESS-NAME,ChatGPT for Chrome,{MAIN_GROUP}")
-            rules.append(f"PROCESS-NAME,codex,{MAIN_GROUP}")
-            rules.append(f"PROCESS-NAME,SkyComputerUseService,{MAIN_GROUP}")
-        if app == "/Applications/Antigravity.app":
-            rules.append(f"PROCESS-NAME,agy,{MAIN_GROUP}")
+    rules.append(f"IN-PORT,{wl_proxy_port},{MAIN_GROUP}")
 
     if mode == "smart":
         for suf in SMART_PROXY_SUFFIXES:
@@ -1036,8 +1116,10 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
         if nodes_file.is_file():
             proxies = json.loads(nodes_file.read_text(encoding="utf-8"))
 
+    wl_proxy_port, wl_default_port = compute_internal_ports(int(st["mixedPort"]), int(st["cliPort"]))
+
     if not proxies:
-        proxies = [{"name": "占位节点", "type": "socks5", "server": "127.0.0.1", "port": int(st["mixedPort"])}]
+        proxies = [{"name": "占位节点", "type": "socks5", "server": "127.0.0.1", "port": wl_default_port}]
 
     apps = load_whitelist()
     crules = load_custom_rules()
@@ -1059,7 +1141,7 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
         dns_cfg["nameserver-policy"] = {f"+.{dom}": dns_list for dom in bypass_suffixes}
 
     cfg = {
-        "mixed-port": int(st["mixedPort"]),
+        "mixed-port": 0,
         "port": 0,
         "socks-port": 0,
         "redir-port": 0,
@@ -1067,14 +1149,17 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
         "allow-lan": allow_lan,
         "bind-address": bind_addr,
         "mode": "rule",
-        "find-process-mode": "always",
+        "find-process-mode": "off",
         "tcp-concurrent": True,
         "unified-delay": True,
         "keep-alive-idle": 15,
         "keep-alive-interval": 15,
-        "global-client-fingerprint": "chrome",
         "external-controller": "127.0.0.1:9097",
-        "listeners": [{"name": "cli-mixed", "type": "mixed", "port": int(st["cliPort"]), "listen": bind_addr}],
+        "listeners": [
+            {"name": "cli-mixed", "type": "mixed", "port": int(st["cliPort"]), "listen": bind_addr},
+            {"name": "wl-proxy", "type": "mixed", "port": wl_proxy_port, "listen": "127.0.0.1"},
+            {"name": "wl-default", "type": "mixed", "port": wl_default_port, "listen": "127.0.0.1"},
+        ],
         "tun": {"enable": False, "auto-route": False, "auto-detect-interface": False},
         "dns": dns_cfg,
         "geo-auto-update": False,
@@ -1110,6 +1195,8 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
         if check.returncode != 0:
             raise RuntimeError("Mihomo 配置校验失败，已拒绝写入不兼容的节点或规则")
 
+        write_router_config(apps, st)
+
         if hot_reload:
             try:
                 mihomo_req("PUT", "/configs?force=true", {"path": str(RUNTIME_CFG)}, timeout=8)
@@ -1118,10 +1205,14 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
                     if saved_choice in valid_choices:
                         qgroup = urllib.parse.quote(MAIN_GROUP, safe="")
                         mihomo_req("PUT", f"/proxies/{qgroup}", {"name": saved_choice}, timeout=4)
-                if close_connections:
-                    mihomo_req("DELETE", "/connections", timeout=3)
             except Exception:
                 pass
+            notify_router_reload()
+            if close_connections:
+                try:
+                    mihomo_req("DELETE", "/connections", timeout=3)
+                except Exception:
+                    pass
     except Exception:
         if old_cfg is not None:
             RUNTIME_CFG.write_text(old_cfg, encoding="utf-8")
@@ -1471,6 +1562,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             with OPENER.open(req, timeout=10) as resp:
                 resp_body = resp.read()
+                if method == "GET" and target_path.startswith("/connections") and resp.status == 200 and resp_body:
+                    try:
+                        data = json.loads(resp_body.decode("utf-8"))
+                        conns = data.get("connections") if isinstance(data, dict) else None
+                        if isinstance(conns, list) and conns:
+                            st = load_settings()
+                            cli_port = int(st.get("cliPort", 7898))
+                            wl_proxy_port, _ = compute_internal_ports(int(st.get("mixedPort", 7897)), cli_port)
+                            rmap = query_router_conns()
+                            for c in conns:
+                                if not isinstance(c, dict):
+                                    continue
+                                meta = c.get("metadata")
+                                if not isinstance(meta, dict):
+                                    continue
+                                src_ip = meta.get("sourceIP")
+                                src_port = str(meta.get("sourcePort") or "")
+                                info = rmap.get(src_port) if src_ip in ("127.0.0.1", "::1") else None
+                                if isinstance(info, dict):
+                                    if not meta.get("process") and info.get("process"):
+                                        meta["process"] = info["process"]
+                                    if not meta.get("processPath") and info.get("processPath"):
+                                        meta["processPath"] = info["processPath"]
+                                    if c.get("rule") == "InPort" and str(c.get("rulePayload") or "") == str(wl_proxy_port):
+                                        c["rule"] = "AppWhitelist"
+                                        c["rulePayload"] = info.get("app") or info.get("process") or ""
+                                elif c.get("rule") == "InPort" and str(c.get("rulePayload") or "") == str(cli_port):
+                                    if not meta.get("process"):
+                                        meta["process"] = f"CLI (:{cli_port})"
+                            resp_body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                    except Exception:
+                        pass
                 self.send_response(resp.status)
                 self.send_header("Content-Type", resp.headers.get("Content-Type") or "application/json")
                 self.send_header("Content-Length", str(len(resp_body)))

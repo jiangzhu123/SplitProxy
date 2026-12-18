@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private var backendProc: Process?
     private var mihomoProc: Process?
+    private var routerProc: Process?
     private var shuttingDown = false
 
     private let panelPort: UInt16 = 9098
@@ -34,6 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private var mihomoBinPath: String {
         Bundle.main.resourceURL!.appendingPathComponent("bin/mihomo").path
+    }
+
+    private var routerBinPath: String {
+        Bundle.main.resourceURL!.appendingPathComponent("bin/splitproxy-router").path
     }
 
     private var backendScriptPath: String {
@@ -111,8 +116,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         shuttingDown = true
         disableSysproxyIfOwned()
+        terminateProcess(routerProc)
         terminateProcess(mihomoProc)
         terminateProcess(backendProc)
+        try? FileManager.default.removeItem(at: dataDir.appendingPathComponent("router.sock"))
     }
 
     // MARK: - Window & Menu Setup
@@ -414,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         env["SPLITPROXY_MIHOMO_BIN"] = mihomoBinPath
         env["SPLITPROXY_UI_HTML"] = uiHtmlPath
 
-        // 1. Initialize runtime.yaml synchronously before starting mihomo
+        // 1. Initialize runtime.yaml and router.conf synchronously before starting daemons
         let initProc = Process()
         initProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         initProc.arguments = [backendScriptPath, "--init-only"]
@@ -424,6 +431,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             initProc.waitUntilExit()
             if initProc.terminationStatus != 0 { return false }
         } catch {
+            return false
+        }
+
+        let mixedPort = UInt16(readMixedPortFromDisk())
+        currentMixedPort = Int(mixedPort)
+        if isPortOpen(mixedPort) {
             return false
         }
 
@@ -446,7 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return false
         }
 
-        // 3. Start bundled mihomo core (127.0.0.1:7897 / 7898 / 9097)
+        // 3. Start bundled mihomo core (127.0.0.1:7898 / 17897 / 17898 / 9097)
         let runtimeCfg = dataDir.appendingPathComponent("runtime.yaml").path
         let mp = Process()
         mp.executableURL = URL(fileURLWithPath: mihomoBinPath)
@@ -462,6 +475,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         if !waitForPort(mihomoPort, timeoutSeconds: 5.0) {
+            terminateProcess(mihomoProc)
+            terminateProcess(backendProc)
+            return false
+        }
+
+        // 4. Start native libproc front-router (127.0.0.1:7897 -> mihomo listeners)
+        let routerCfg = dataDir.appendingPathComponent("router.conf").path
+        let routerSock = dataDir.appendingPathComponent("router.sock").path
+        let rp = Process()
+        rp.executableURL = URL(fileURLWithPath: routerBinPath)
+        rp.arguments = ["--config", routerCfg, "--sock", routerSock]
+        rp.standardOutput = openLogHandle(name: "router.log")
+        rp.standardError = openLogHandle(name: "router.err.log")
+        do {
+            try rp.run()
+            routerProc = rp
+        } catch {
+            terminateProcess(mihomoProc)
+            terminateProcess(backendProc)
+            return false
+        }
+
+        if !waitForPort(mixedPort, timeoutSeconds: 5.0) {
+            terminateProcess(routerProc)
             terminateProcess(mihomoProc)
             terminateProcess(backendProc)
             return false

@@ -36,6 +36,13 @@ cp -f "$ROOT/Resources/ui/index.html" "$RES_DIR/ui/index.html"
 cp -f "$MIHOMO_SRC" "$RES_DIR/bin/mihomo"
 chmod 755 "$RES_DIR/backend/server.py" "$RES_DIR/bin/mihomo"
 
+/usr/bin/clang \
+  -O2 -Wall -Wextra -pthread \
+  -target arm64-apple-macosx13.0 \
+  "$ROOT/Sources/router.c" \
+  -o "$RES_DIR/bin/splitproxy-router"
+chmod 755 "$RES_DIR/bin/splitproxy-router"
+
 if [ -f "$ICON_SRC" ]; then
   cp -f "$ICON_SRC" "$RES_DIR/AppIcon.icns"
 fi
