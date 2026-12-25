@@ -690,8 +690,104 @@ def load_profile_index():
 
 
 def save_profile_index(index_data):
-    PROFILE_INDEX.write_text(json.dumps(index_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(PROFILE_INDEX, 0o600)
+    temp = PROFILE_INDEX.with_suffix(".tmp")
+    temp.write_text(json.dumps(index_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(temp, 0o600)
+    os.replace(temp, PROFILE_INDEX)
+
+
+def node_hostname(value):
+    value = str(value or "").lower().rstrip(".")
+    if len(value) > 253 or "." not in value or value.endswith(".local"):
+        return ""
+    if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in value.split(".")):
+        return ""
+    return value if re.fullmatch(r"[a-z][a-z0-9-]*", value.rsplit(".", 1)[-1]) else ""
+
+
+def ss_host(node):
+    # Only rewrite SS endpoints. Other protocols may derive TLS/SNI from server.
+    if node.get("type") == "ss" and node.get("plugin") in (None, "", "obfs"):
+        return node_hostname(node.get("server"))
+    return ""
+
+
+def parse_node_hosts(content, nodes):
+    """Read exact [Host] aliases only. Never import scripts, rules or module URLs."""
+    if not isinstance(content, str) or len(content.encode("utf-8")) > 1_048_576:
+        raise ValueError("映射内容应为不超过 1 MB 的文本")
+    if not content.strip():
+        return {}
+    sources = {ss_host(n) for n in nodes} - {""}
+    lines = content.lstrip("\ufeff").splitlines()
+    in_hosts = not any(line.strip().startswith("[") for line in lines)
+    pairs = {}
+    for number, line in enumerate(lines, 1):
+        line = line.split("#", 1)[0].split(";", 1)[0].strip()
+        if line.startswith("["):
+            in_hosts = line.lower() == "[host]"
+            continue
+        if not in_hosts or not line:
+            continue
+        left, sep, right = line.partition("=")
+        source = node_hostname(left.strip())
+        if source not in sources:
+            continue
+        target = node_hostname(right.strip())
+        if not sep or not target or source == target:
+            raise ValueError(f"第 {number} 行需要两个不同的完整域名")
+        if source in pairs and pairs[source] != target:
+            raise ValueError(f"第 {number} 行与前面的映射冲突")
+        pairs[source] = target
+    if not pairs:
+        raise ValueError("没有匹配此配置 Shadowsocks 节点的域名映射，已保留原设置")
+    return pairs
+
+
+def apply_node_hosts(nodes, profile):
+    # A single exact substitution, on runtime copies only. Never change the raw subscription.
+    aliases = profile.get("nodeHosts") or {}
+    if not aliases:
+        return nodes, 0
+    result, matched = [], 0
+    for node in nodes:
+        source = ss_host(node)
+        target = node_hostname(aliases.get(source)) if source else ""
+        if target and source != target:
+            node = dict(node, server=target)
+            matched += 1
+        result.append(node)
+    return result, matched
+
+
+def profile_hosts(pid, content=None):
+    with CONFIG_LOCK:
+        idx = load_profile_index()
+        profile = next((p for p in idx["profiles"] if p["id"] == pid), None)
+        if not profile:
+            raise ValueError("找不到指定配置")
+        nodes = json.loads((PROFILES_DIR / f"{pid}.nodes.json").read_text(encoding="utf-8"))
+        previous = profile.get("nodeHosts") or {}
+        if content is not None:
+            pairs = parse_node_hosts(content, nodes)
+            if pairs != previous:
+                original = dict(profile)
+                if pairs:
+                    profile["nodeHosts"] = pairs
+                else:
+                    profile.pop("nodeHosts", None)
+                save_profile_index(idx)
+                if pid == idx.get("activeProfileId"):
+                    try:
+                        rebuild_runtime_yaml(hot_reload=True, require_reload=True)
+                    except Exception:
+                        profile.clear()
+                        profile.update(original)
+                        save_profile_index(idx)
+                        rebuild_runtime_yaml(hot_reload=True)
+                        raise
+        _, matched = apply_node_hosts(nodes, profile)
+        return {"hosts": profile.get("nodeHosts") or {}, "matched": matched, "total": len(nodes)}
 
 
 def safe_profile_list(index_data):
@@ -706,6 +802,7 @@ def safe_profile_list(index_data):
             "useProxy": bool(p.get("useProxy", False)),
             "updatedAt": p.get("updatedAt", ""),
             "nodeCount": p.get("nodeCount", 0),
+            "hostCount": len(p.get("nodeHosts") or {}),
             "userinfo": p.get("userinfo") or {},
         })
     return {"activeProfileId": index_data.get("activeProfileId"), "profiles": safe}
@@ -1105,7 +1202,7 @@ def mihomo_req(method, path, payload=None, timeout=8):
         return resp.status, resp.read()
 
 
-def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
+def rebuild_runtime_yaml(hot_reload=True, close_connections=False, require_reload=False):
     ensure_dirs()
     st = load_settings()
     idx = load_profile_index()
@@ -1121,18 +1218,25 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
     if not proxies:
         proxies = [{"name": "占位节点", "type": "socks5", "server": "127.0.0.1", "port": wl_default_port}]
 
+    profile = next((p for p in idx.get("profiles", []) if p["id"] == active_id), {})
+    proxies, mapped = apply_node_hosts(proxies, profile)
     apps = load_whitelist()
     crules = load_custom_rules()
     dns_list = st.get("dnsServers") or ["223.5.5.5", "119.29.29.29"]
     bypass_suffixes = extract_custom_bypass_domains(st.get("bypassDomains") or [])
     allow_lan = bool(st.get("allowLan", False))
     bind_addr = "*" if allow_lan else "127.0.0.1"
+    # Resolve mapped entrances independently of a VPN's virtual system resolver.
+    # Keep the user's existing system DNS for direct traffic and intranet domains.
+    proxy_dns = dns_list
+    if mapped:
+        proxy_dns = [d for d in dns_list if d.lower() not in ("system", "system://")] or DEFAULT_SETTINGS["dnsServers"]
     dns_cfg = {
         "enable": True,
         "enhanced-mode": "redir-host",
         "cache-algorithm": "arc",
         "ipv6": False,
-        "proxy-server-nameserver": dns_list,
+        "proxy-server-nameserver": proxy_dns,
         "nameserver": dns_list,
         "direct-nameserver": dns_list,
         "direct-nameserver-follow-policy": True,
@@ -1206,7 +1310,8 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False):
                         qgroup = urllib.parse.quote(MAIN_GROUP, safe="")
                         mihomo_req("PUT", f"/proxies/{qgroup}", {"name": saved_choice}, timeout=4)
             except Exception:
-                pass
+                if require_reload:
+                    raise RuntimeError("内核未确认加载，已回退域名映射")
             notify_router_reload()
             if close_connections:
                 try:
@@ -1687,6 +1792,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif path == "/api/profiles":
             self.send_json(200, safe_profile_list(load_profile_index()))
+        elif path == "/api/profiles/hosts":
+            try:
+                self.send_json(200, profile_hosts((qs.get("id") or [""])[0]))
+            except (ValueError, OSError):
+                self.send_json(400, {"error": "无法读取该配置的映射"})
         elif path == "/api/profiles/shadowrocket-subs":
             try:
                 self.send_json(200, {"subs": list_shadowrocket_subs()})
@@ -1817,6 +1927,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif self.path == "/api/logs/clear":
                 clear_mihomo_logs()
                 self.send_json(200, {"ok": True})
+
+            elif self.path == "/api/profiles/hosts":
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("请使用 JSON 提交映射")
+                if int(self.headers.get("Content-Length", "0")) > 2_097_152:
+                    raise ValueError("映射文件过大")
+                payload = self.read_json_body()
+                if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+                    raise ValueError("缺少映射文本")
+                result = profile_hosts(str(payload.get("id") or ""), payload["content"])
+                self.send_json(200, {"ok": True, **result})
 
             elif self.path == "/api/profiles/import-url":
                 payload = self.read_json_body()

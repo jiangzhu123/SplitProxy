@@ -1313,7 +1313,7 @@
             <div class="setting-row">
               <div class="setting-label">
                 <strong>自定义解析 DNS（逗号分隔）</strong>
-                <span>用于直连与代理节点域名解析，避免外部 VPN 覆盖系统 DNS 后超时</span>
+                <span>system 跟随系统解析。域名映射生效时，节点优先用自定义 DNS，仅填写 system 时使用内置 DNS。</span>
               </div>
               <div class="setting-ctrl" style="width:260px;">
                 <input id="setDnsServers" class="mac-input" type="text" placeholder="223.5.5.5, 119.29.29.29" />
@@ -1492,6 +1492,10 @@
                 </div>
               </div>
               <div class="help-item">
+                <div class="help-item-title"><span>独立使用服务商提供的节点域名映射</span></div>
+                <div class="help-item-desc">若订阅另附入口模块，请在 <strong>订阅配置 → 域名映射</strong> 选择本地文件或粘贴 [Host] 内容。每行一组 <code>原域名 = 入口域名</code>。仅匹配普通和 obfs 混淆的 Shadowsocks 节点。保存后可查看匹配数。若服务商更换了域名，请重新导入最新模块。</div>
+              </div>
+              <div class="help-item">
                 <div class="help-item-title"><span>常见问题快速排查</span></div>
                 <div class="help-item-desc">① <strong>应用勾选后不走代理</strong>：确认已点击右上角「保存更改」，且部分 App 不读取 macOS 系统代理时，需配合其内置代理设置指向 <code>127.0.0.1:7897</code> 或 <code>7898</code>；② <strong>企业 VPN 连接后 DNS 超时</strong>：在「偏好设置 → 自定义解析 DNS」保留公网 DNS（如 <code>223.5.5.5</code>）；③ <strong>节点全部超时</strong>：打开「运行日志」调整日志级别为 <code>info</code> 或 <code>debug</code> 检查握手报错，或更新订阅链接。</div>
               </div>
@@ -1536,6 +1540,32 @@
       <div class="sheet-foot">
         <button class="mac-btn" onclick="closeRuleSheet()">取消</button>
         <button id="saveRuleBtn" class="mac-btn primary" onclick="addCustomRule()">添加并生效</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="hostSheetBackdrop" class="sheet-backdrop hidden" onclick="if(event.target===this) closeHostSheet()">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="hostTitle" style="max-width:580px;max-height:100%;overflow:auto;">
+      <div class="sheet-head">
+        <h2 id="hostTitle">节点域名映射</h2>
+        <span class="pill-tag muted" id="hostCount"></span>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);line-height:1.6;">
+        仅将此订阅中匹配的 Shadowsocks 节点指向服务商提供的入口域名。更新订阅时保留映射，原始节点和系统 DNS 不变。
+      </div>
+      <div class="form-field">
+        <label for="hostFile">读取本地模块的 [Host] 段（可选）</label>
+        <input type="file" id="hostFile" class="mac-input" accept=".sgmodule,.conf,.txt" onchange="loadHostFile(this)" />
+      </div>
+      <div class="form-field">
+        <label for="hostText">每行填写一组「原域名 = 入口域名」，也可以粘贴模块全文</label>
+        <textarea id="hostText" class="mac-textarea" rows="7" spellcheck="false" autocapitalize="off"
+          style="font-family:ui-monospace,monospace;resize:vertical;" placeholder="node.example.com = entry.example.net"></textarea>
+        <span style="font-size:11.5px;color:var(--text-secondary);">只保存匹配的域名对。清空内容并保存可恢复原始地址。</span>
+      </div>
+      <div class="sheet-foot">
+        <button class="mac-btn" onclick="closeHostSheet()">取消</button>
+        <button class="mac-btn primary" id="saveHosts" onclick="saveHostSheet()">保存映射</button>
       </div>
     </div>
   </div>
@@ -1728,10 +1758,10 @@
       return item.history[item.history.length - 1].delay;
     }
 
-    function delayPill(delay, isTesting) {
+    function delayPill(delay, isTesting, timedOut) {
       if (isTesting) return `<span class="pill-tag muted">测速中</span>`;
       if (delay === null || delay === undefined) return `<span class="pill-tag muted">未测</span>`;
-      if (delay === 0) return `<span class="pill-tag bad">超时</span>`;
+      if (delay === 0) return `<span class="pill-tag bad">${timedOut ? "超时" : "测速失败"}</span>`;
       if (delay < 300) return `<span class="pill-tag ok">${delay} ms</span>`;
       if (delay < 800) return `<span class="pill-tag mid">${delay} ms</span>`;
       return `<span class="pill-tag bad">${delay} ms</span>`;
@@ -1804,7 +1834,7 @@
       }
       if (tab === "apps") loadApps(true);
       if (tab === "conns") loadConnections();
-      if (tab === "profiles") { loadProfiles(); loadShadowrocketSubs(); }
+      if (tab === "profiles") loadProfiles();
       if (tab === "rules") loadRules();
       if (tab === "logs") loadLogs();
       if (tab === "settings") { loadSettings(); loadKernelVersion(); }
@@ -2079,7 +2109,7 @@
             <div class="node-foot">
               <span>${escapeHtml((item.type || "ss").toUpperCase())}${active ? ' · <strong style="color:var(--accent)">当前</strong>' : ''}</span>
               <span style="display:flex;align-items:center;gap:6px;">
-                ${delayPill(delay, testingSet.has(name))}
+                ${delayPill(delay, testingSet.has(name), proxiesMap[name]?.history?.at(-1)?.timedOut)}
                 <button class="tiny-btn" onclick="event.stopPropagation(); testSingleNode(${safeName})">测速</button>
               </span>
             </div>
@@ -2111,7 +2141,7 @@
         const url = `${MIHOMO_PREFIX}/proxies/${encodeURIComponent(name)}/delay?timeout=${encodeURIComponent(timeout)}&url=${encodeURIComponent(testUrl)}`;
         const res = await fetch(url);
         proxiesMap[name] = proxiesMap[name] || {};
-        if (!res.ok) proxiesMap[name].history = [{ delay: 0 }];
+        if (!res.ok) proxiesMap[name].history = [{ delay: 0, timedOut: res.status === 504 }];
         else { const data = await res.json(); proxiesMap[name].history = [{ delay: data.delay || 0 }]; }
       } catch {
         proxiesMap[name] = proxiesMap[name] || {};
@@ -2340,6 +2370,7 @@
               ${fmtQuotaHtml(p.userinfo)}
             </div>
             <div style="display:flex;align-items:center;gap:7px;flex-shrink:0;">
+              <button class="mac-btn" onclick="openHostSheet(${safeId})">域名映射${p.hostCount ? " · " + p.hostCount : ""}</button>
               ${!isActive ? `<button class="mac-btn primary" onclick="activateProfile(${safeId})">启用</button>` : ''}
               ${(p.hasUrl || p.sourceType === "shadowrocket") ? `<button class="mac-btn" onclick="updateProfile(${safeId})">更新</button>` : ''}
               ${list.length > 1 ? `<button class="mac-btn danger-text" onclick="deleteProfile(${safeId})">删除</button>` : ''}
@@ -2349,9 +2380,61 @@
       }).join("");
     }
 
+    async function openHostSheet(id) {
+      const sheet = document.getElementById("hostSheetBackdrop");
+      try {
+        const data = await rawApi("/api/profiles/hosts?id=" + encodeURIComponent(id));
+        const p = profilesData.profiles.find(x => x.id === id);
+        sheet.dataset.id = id;
+        document.getElementById("hostTitle").textContent = (p?.name || "") + " · 节点域名映射";
+        document.getElementById("hostCount").textContent = "已匹配 " + data.matched + " / " + data.total;
+        document.getElementById("hostFile").value = "";
+        document.getElementById("hostText").value = Object.entries(data.hosts).map(([from, to]) => from + " = " + to).join("\n");
+        sheet.classList.remove("hidden");
+        document.getElementById("hostText").focus();
+      } catch (err) { showToast(err.message); }
+    }
+
+    function closeHostSheet() {
+      if (document.getElementById("saveHosts").disabled) return;
+      const sheet = document.getElementById("hostSheetBackdrop");
+      sheet.classList.add("hidden");
+      delete sheet.dataset.id;
+      document.getElementById("hostText").value = "";
+    }
+
+    async function loadHostFile(input) {
+      const file = input.files[0];
+      if (!file) return;
+      if (file.size > 1048576) { input.value = ""; showToast("请选择不超过 1 MB 的模块"); return; }
+      try {
+        const text = await file.text();
+        if (input.files[0] !== file) return;
+        if (!text.trim()) { showToast("所选文件为空"); return; }
+        document.getElementById("hostText").value = text;
+      } catch { showToast("无法读取此模块文件"); }
+    }
+
+    async function saveHostSheet() {
+      const id = document.getElementById("hostSheetBackdrop").dataset.id;
+      const button = document.getElementById("saveHosts");
+      if (!id || button.disabled) return;
+      const content = document.getElementById("hostText").value;
+      button.disabled = true;
+      try {
+        const data = await rawApi("/api/profiles/hosts", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id, content })
+        });
+        button.disabled = false;
+        closeHostSheet();
+        showToast(data.matched ? "已为 " + data.matched + " 个节点应用域名映射" : "已恢复原始节点地址");
+        await Promise.all([loadProfiles(), loadProxies()]);
+      } catch (err) { showToast("未保存映射 · " + err.message); }
+      finally { button.disabled = false; }
+    }
+
     function openImportSheet() {
       document.getElementById("importSheetBackdrop").classList.remove("hidden");
-      loadShadowrocketSubs();
       switchSheetTab("url");
     }
 
@@ -2360,6 +2443,7 @@
     }
 
     function switchSheetTab(tab) {
+      if (tab === "sr") loadShadowrocketSubs();
       document.querySelectorAll("[data-sheet-tab]").forEach(b => b.classList.toggle("active", b.dataset.sheetTab === tab));
       ["url", "text", "sr"].forEach(t => document.getElementById(`sheet-${t}`).classList.toggle("hidden", t !== tab));
     }
@@ -2720,6 +2804,11 @@
 
     // Keyboard Shortcuts (⌘1-6, ⌘,, ⌘/, ⌘F, ⌘S, ⌘I, Esc)
     document.addEventListener("keydown", e => {
+      if (!document.getElementById("hostSheetBackdrop").classList.contains("hidden")) {
+        if (e.key === "Escape") closeHostSheet();
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveHostSheet(); }
+        return;
+      }
       if (e.key === "Escape") { closeImportSheet(); closeRuleSheet(); return; }
       if (!(e.metaKey || e.ctrlKey)) return;
       if (e.key === "1") { e.preventDefault(); switchTab("apps"); }
