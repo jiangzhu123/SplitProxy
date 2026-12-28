@@ -281,6 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.updates.offerWhenActive() }
         webView?.evaluateJavaScript("window.onNativeFocus && window.onNativeFocus()", completionHandler: nil)
     }
 

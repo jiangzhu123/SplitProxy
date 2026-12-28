@@ -1,6 +1,5 @@
 import Foundation
 import CryptoKit
-import SystemConfiguration
 import Darwin
 
 struct UpdateFailure: LocalizedError {
@@ -49,53 +48,144 @@ struct UpdateRelease: Decodable {
     }
 }
 
-// The app holds no GitHub credential. gh handles private release access using
-// the login of the current macOS user. Never execute commands from a release.
+// The client never reads gh configuration, browser cookies or login credentials.
+// Build URLs from the pinned repository and the validated release tag, not
+// arbitrary links in release notes. The signed ZIP remains the root of trust.
 struct GitHubReleases {
     static let repository = "jiangzhu123/SplitProxy"
-    let cli: URL
+    static let latestURL = URL(string: "https://github.com/\(repository)/releases/latest/download/SplitProxy-update.json")!
+    static let apiURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
+    let configuration: URLSessionConfiguration
 
-    init() throws {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let paths = [home.appendingPathComponent(".local/bin/gh").path, "/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
-        guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            throw UpdateFailure("需要安装 GitHub CLI（gh），并登录可访问私有仓库的账号。")
-        }
-        cli = URL(fileURLWithPath: path)
-    }
-
-    private var environment: [String: String] {
-        var env = ["HOME": FileManager.default.homeDirectoryForCurrentUser.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-                   "GH_HOST": "github.com", "GH_NO_UPDATE_NOTIFIER": "1", "GH_PROMPT_DISABLED": "1",
-                   "GH_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"]
-        // Go's HTTP client does not inherit the macOS proxy by default. Follow
-        // the active loopback proxy; never send this request to an internal core port.
-        if let proxies = SCDynamicStoreCopyProxies(nil) as? [String: Any],
-           (proxies["HTTPSEnable"] as? NSNumber)?.boolValue == true,
-           let host = proxies["HTTPSProxy"] as? String, ["127.0.0.1", "localhost"].contains(host),
-           let port = proxies["HTTPSPort"] as? Int, (1...65535).contains(port) {
-            env["HTTPS_PROXY"] = "http://127.0.0.1:\(port)"
-        }
-        return env
+    init(configuration: URLSessionConfiguration = .ephemeral) {
+        self.configuration = configuration
     }
 
     func latest() throws -> UpdateRelease {
-        let json = try updateCommand(cli, ["api", "--hostname", "github.com", "repos/\(Self.repository)/releases/latest"],
-                                     environment: environment, timeout: 35,
-                                     failure: "无法查询私有发布版，请检查网络和 gh 的 GitHub 登录状态。")
-        return try JSONDecoder().decode(UpdateRelease.self, from: json)
+        // Avoid sharing the anonymous REST quota with every user on the same exit IP.
+        // Fall back to the API for older releases or a temporarily unavailable asset.
+        if let data = try? PublicTransfer(limit: 32 * 1024).fetch(Self.latestURL, configuration: configuration),
+           let release = try? JSONDecoder().decode(UpdateRelease.self, from: data) {
+            return release
+        }
+        let bytes = try PublicTransfer(limit: 2 * 1024 * 1024).fetch(Self.apiURL, configuration: configuration)
+        do { return try JSONDecoder().decode(UpdateRelease.self, from: bytes) }
+        catch { throw UpdateFailure("无法读取 GitHub 正式版信息，请稍后重试。") }
     }
 
     func download(tag: String, name: String, to folder: URL) throws {
-        try updateCommand(cli, ["release", "download", tag, "--repo", "github.com/\(Self.repository)",
-                                "--pattern", name, "--pattern", name + ".sig", "--dir", folder.path],
-                          environment: environment, timeout: 300, failure: "下载更新失败，请稍后重试。")
+        guard tag.first == "v", AppVersion(String(tag.dropFirst())) != nil,
+              name == "SplitProxy-\(tag)-arm64.zip" else { throw UpdateFailure("发布文件名不正确。") }
+        for file in [name + ".sig", name] {
+            let url = URL(string: "https://github.com/\(Self.repository)/releases/download/\(tag)/\(file)")!
+            let transfer = PublicTransfer(limit: file == name ? 128 * 1024 * 1024 : 64)
+            try transfer.fetch(url, configuration: configuration, destination: folder.appendingPathComponent(file))
+        }
     }
 }
 
-// Avoid shell interpolation, interactive prompts and exposing gh diagnostics to the UI.
+// One transfer per delegate. URLSession serializes callbacks; the updater's
+// background worker waits for completion without blocking AppKit.
+final class PublicTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let limit: Int
+    private let done = DispatchSemaphore(value: 0)
+    private var output: FileHandle?
+    private var body = Data()
+    private var received = 0
+    private var failure: Error?
+
+    init(limit: Int) { self.limit = limit }
+
+    static func allowed(_ url: URL) -> Bool {
+        guard url.scheme == "https", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443, let host = url.host?.lowercased() else { return false }
+        return ["api.github.com", "github.com", "release-assets.githubusercontent.com",
+                "objects.githubusercontent.com", "github-releases.githubusercontent.com"].contains(host)
+    }
+
+    @discardableResult
+    func fetch(_ url: URL, configuration: URLSessionConfiguration, destination: URL? = nil) throws -> Data {
+        guard Self.allowed(url) else { throw UpdateFailure("更新地址不受信任。") }
+        if let destination {
+            try Data().write(to: destination, options: .withoutOverwriting)
+            output = try FileHandle(forWritingTo: destination)
+        }
+        defer { try? output?.close() }
+        let config = configuration.copy() as! URLSessionConfiguration
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpAdditionalHeaders = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = destination == nil ? 40 : 300
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: url)
+        request.setValue("SplitProxy-macOS", forHTTPHeaderField: "User-Agent")
+        request.setValue(url.host == "api.github.com" ? "application/vnd.github+json" : "application/octet-stream", forHTTPHeaderField: "Accept")
+        session.dataTask(with: request).resume()
+        done.wait()
+        if let failure { throw failure }
+        return body
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let url = request.url, Self.allowed(url) else {
+            failure = UpdateFailure("GitHub 返回了不受信任的下载地址。")
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse, let url = http.url, Self.allowed(url), http.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if failure == nil {
+                failure = UpdateFailure([403, 429].contains(code)
+                    ? "GitHub 暂时限制访问，请稍后再检查。"
+                    : "无法获取 GitHub 正式版（HTTP \(code)），请检查网络或稍后重试。")
+            }
+            completionHandler(.cancel)
+            return
+        }
+        guard response.expectedContentLength <= Int64(limit) else {
+            failure = UpdateFailure("更新文件超出大小限制。")
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failure == nil else { return }
+        received += data.count
+        guard received <= limit else {
+            failure = UpdateFailure("更新文件超出大小限制。")
+            dataTask.cancel()
+            return
+        }
+        do {
+            if let output { try output.write(contentsOf: data) }
+            else { body.append(data) }
+        } catch {
+            failure = error
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if failure == nil && error != nil { failure = UpdateFailure("无法连接 GitHub，请检查网络后重试。") }
+        done.signal()
+    }
+}
+
 @discardableResult
-private func updateCommand(_ executable: URL, _ args: [String], environment: [String: String]? = nil,
+private func updateCommand(_ executable: URL, _ args: [String],
                            timeout: TimeInterval, failure: String) throws -> Data {
     let task = Process(), output = Pipe()
     task.executableURL = executable
@@ -103,7 +193,6 @@ private func updateCommand(_ executable: URL, _ args: [String], environment: [St
     task.standardInput = FileHandle.nullDevice
     task.standardError = FileHandle.nullDevice
     task.standardOutput = output
-    if let environment { task.environment = environment }
     try task.run()
     let timer = DispatchWorkItem { if task.isRunning { task.terminate() } }
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
@@ -183,8 +272,7 @@ struct AppUpdateEngine {
         return try Curve25519.Signing.PublicKey(rawRepresentation: data)
     }
 
-    func check() throws -> Pending? {
-        let github = try GitHubReleases()
+    func check(using github: GitHubReleases = GitHubReleases()) throws -> Pending? {
         return try prepare(try github.latest(), download: github.download)
     }
 

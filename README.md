@@ -1,5 +1,7 @@
 # SplitProxy
 
+[下载最新正式版](https://github.com/jiangzhu123/SplitProxy/releases/latest) · macOS 13+ · Apple 芯片 · 应用更新免登录
+
 面向 macOS 的原生分流代理客户端，基于 **AppKit + WKWebView + Mihomo (Clash Meta)** 构建。采用用户态（零管理员提权、无 TUN 虚拟网卡）架构，支持按应用进程精细分流与企业 VPN 和谐共存。
 
 ---
@@ -20,20 +22,23 @@
 
 ---
 
-## 应用自动更新（1.4.0）
+## 应用自动更新和手动更新（1.4.1）
 
-1. 1.3.1 及更早版本需要先安装一次带更新器的正式版。应用放在 `/Applications/SplitProxy.app` 后，从下次启动开始默认检查更新。关闭主窗口仍会保留后台代理。
-2. 在「SplitProxy」菜单或菜单栏图标中选择「检查更新…」可手动检查。勾选「自动更新 SplitProxy」后，启动约 45 秒检查一次，随后每 6 小时检查。关闭开关会取消已排队的安装。「偏好设置」中的订阅自动更新单独运行。
-3. 只检查私有仓库 `jiangzhu123/SplitProxy` 的最新正式 Release。需要本机已登录并有仓库读取权限的 GitHub CLI，支持 `~/.local/bin/gh`、`/opt/homebrew/bin/gh` 和 `/usr/local/bin/gh`。检查失败可用 `gh auth status --hostname github.com` 核实登录。应用通过 gh 下载，令牌不会写入项目或安装包。
-4. 新版本下载并验签后，菜单会显示待安装版本。可点击该项取消本次安装。正常退出（⌘Q）时停止代理服务，重新验签并检查应用标识、构建号、系统要求、内置公钥及应用签名，然后整体替换。更新器不会强制重启，用户下次打开时运行新版。网络或验证失败会保留原版，中途手动换过应用也不会覆盖。
-5. 旧应用保存在 `~/Library/Application Support/SplitProxy/Backups/before-update-*/SplitProxy.app`。订阅、设置和白名单仍由原目录管理。需要回退时，先关闭自动更新并退出，再用备份替换应用。
+从 [正式版下载页](https://github.com/jiangzhu123/SplitProxy/releases/latest) 获取 DMG，将应用安装到 `/Applications/SplitProxy.app`。1.3.1 及更早版本需手动升级一次。1.4.0 的旧更新器仍依赖 GitHub CLI，若检查失败也可直接安装 DMG。1.4.1 起无需 GitHub 账号、令牌或 GitHub CLI 即可检查和安装更新。
+
+- **自动更新**默认开启。启动约 45 秒后检查一次，随后每 6 小时检查。在后台下载、验签，在菜单中标出新版本，窗口处于前台时提示选择。系统代理不会因检查更新而重启。
+- **手动更新**可从「SplitProxy」菜单或菜单栏图标选择「检查更新…」。关闭「自动更新 SplitProxy」后仍可手动检查。应用更新与订阅更新的开关相互独立。
+- **退出时更新**会在正常退出（⌘Q）后安装，下次打开生效。关闭主窗口只会隐藏窗口。**立即更新并重启**会中断现有连接，请先保存更改。**稍后提醒**会取消本次退出安装，可从菜单重新选择。应用若保持运行，约 6 小时后会再次提醒。
+- 应用先读取最新正式版的 `SplitProxy-update.json`，必要时回退到 GitHub 公开 API。客户端只接受版本号和构建号都高于本机的正式包。下载后和安装前均验证 ZIP 的 Ed25519 签名，解压后核对应用签名、标识、公钥与系统要求。网络故障或验证失败会保留原版。
+- 旧应用保存在 `~/Library/Application Support/SplitProxy/Backups/before-update-*/SplitProxy.app`。订阅、白名单和设置保存在应用包外。回退时先关闭自动更新并退出，再用备份替换应用。
 
 ### 发布后续版本
 
-- 同时递增 `Resources/Info.plist` 中的三段式版本号和整数构建号。完成测试后，提交并推送到私有仓库的 `main`。单独推送代码不会触发应用更新。
-- 在原发布 Mac 上运行 `./release.sh` 可在 `dist/` 生成 DMG、ZIP 和独立签名，运行 `./release.sh --publish` 会打包并发布正式版。脚本会检查仓库可见性、远端提交、版本顺序、应用签名和模拟升级结果。客户端仅下载 ZIP 和对应的 `.zip.sig` 文件。
-- 发布工具使用本机钥匙串的 `com.splitproxy.macos.release-signing` 条目进行 Ed25519 签名，工程只保存 `Resources/UpdatePublicKey`。请保留原钥匙串。切勿把私钥或 GitHub 令牌提交到仓库。私钥丢失时，需在可信 Mac 上更换发版密钥并手动重新安装带新公钥的首版。
-- 这是个人 Mac 私有更新流程，应用继续使用本地签名，未做 Apple Developer ID 签名和公证。
+1. 同时递增 `Resources/Info.plist` 中的三段式版本号和整数构建号。在原发布 Mac 上执行 `./release.sh`，验证本地打包、更新清单、签名和模拟升级结果。
+2. 将测试过的源码提交并推送到 `main`。单独推送代码不会向用户推送更新。
+3. 发布者需登录有写入权限的 GitHub CLI。运行 `./release.sh --publish`，脚本会核对仓库公开状态、远端提交和版本顺序，并发布 DMG、ZIP、ZIP 签名与更新清单四个附件。
+
+签名密钥由原发布 Mac 的钥匙串管理，条目为 `com.splitproxy.macos.release-signing`。工程中仅保存公钥。请妥善备份钥匙串，切勿上传私钥或访问令牌。私钥遗失后，须重新分发含新公钥的首版，旧安装不会接受其他密钥签发的更新。
 
 ## 故障恢复、手动测速与日志上限（1.3.1）
 
@@ -122,12 +127,8 @@ node.example.com = entry.example.net
 - 已安装 **Xcode Command Line Tools**（提供 `/usr/bin/python3` 运行环境；若未安装，可执行 `xcode-select --install`）
 
 ### 安装 `.dmg` 成品包
-1. 下载 `SplitProxy-vX.Y.Z-arm64.dmg` 并双击打开，将 `SplitProxy.app` 拖入右侧 `Applications` 文件夹。
-2. 因应用使用本地 Ad-Hoc 签名且未经过 Apple 公证，首次从网络下载安装时需执行一次以下命令移除隔离属性后再打开：
-   ```bash
-   xattr -cr /Applications/SplitProxy.app
-   open -a SplitProxy
-   ```
+1. 从 [GitHub Releases](https://github.com/jiangzhu123/SplitProxy/releases/latest) 下载 `SplitProxy-vX.Y.Z-arm64.dmg`，打开镜像，将 `SplitProxy.app` 拖入「应用程序」。
+2. 本项目使用本地 Ad Hoc 签名，未经过 Apple Developer ID 签名和公证。首次打开可能被 macOS 拦截，请先核实下载来源和文件完整性。也可按下方说明从源码构建。
 3. 启动后进入 **「订阅配置 → + 导入配置」** 导入你自己的订阅链接、YAML 或节点链接；开启左下角 **「系统代理」** 会自动识别当前活跃物理网口（支持 Wi-Fi 与 USB/有线以太网）。
 
 ---

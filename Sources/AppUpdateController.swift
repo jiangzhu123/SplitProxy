@@ -1,18 +1,27 @@
 import Cocoa
 
-// Own UI state on the main thread. Release queries and downloads run off it.
+// Keep AppKit and the installation decision on the main thread. Only network
+// access and signature checks during download run on the background queue.
 final class AppUpdateController: NSObject {
+    enum Choice { case onExit, now, later }
+
     private let automaticKey = "automaticAppUpdates"
     private let failureKey = "lastAppUpdateFailure"
     private let defaults: UserDefaults
     private let engine: AppUpdateEngine?
+    private let github: GitHubReleases
+    private let prompt: (AppVersion) -> Choice
     private var checks = [NSMenuItem]()
     private var switches = [NSMenuItem]()
     private var timer: Timer?
+    private var reminder: Timer?
     private var checking = false
     private var notify = false
     private var stopped = false
     private var pending: AppUpdateEngine.Pending?
+    private var installOnExit = false
+    private var restart = false
+    private var announce = false
     private var errorMessage: String?
 
     convenience init(backups: URL) {
@@ -22,9 +31,12 @@ final class AppUpdateController: NSObject {
         self.init(engine: installed ? try? AppUpdateEngine(app: app, backups: backups) : nil, defaults: .standard)
     }
 
-    init(engine: AppUpdateEngine?, defaults: UserDefaults) {
+    init(engine: AppUpdateEngine?, defaults: UserDefaults, github: GitHubReleases = GitHubReleases(),
+         prompt: @escaping (AppVersion) -> Choice = AppUpdateController.ask) {
         self.engine = engine
         self.defaults = defaults
+        self.github = github
+        self.prompt = prompt
         super.init()
         defaults.register(defaults: [automaticKey: true])
         errorMessage = defaults.string(forKey: failureKey)
@@ -54,17 +66,18 @@ final class AppUpdateController: NSObject {
 
     private func updateMenus() {
         let title: String
-        if let pending { title = "v\(pending.identity.version) 将在退出时安装…" }
-        else if checking { title = "正在检查或下载更新…" }
+        if let pending {
+            title = installOnExit ? "v\(pending.identity.version) 将在退出时安装…" : "可更新至 v\(pending.identity.version)…"
+        } else if checking { title = "正在检查或下载更新…" }
         else if errorMessage != nil { title = "更新失败，重新检查…" }
         else { title = "检查更新…" }
         for item in checks {
             item.title = title
-            item.toolTip = errorMessage ?? "仅检查 SplitProxy 私有正式发布版"
+            item.toolTip = errorMessage ?? "从 GitHub 获取正式版，无需登录。"
         }
         for item in switches {
             item.state = automatic ? .on : .off
-            item.toolTip = "在后台下载并验证更新，正常退出后安装，不会主动重启。"
+            item.toolTip = "自动下载并验证更新，默认在正常退出时安装。"
         }
     }
 
@@ -75,7 +88,10 @@ final class AppUpdateController: NSObject {
         } else {
             timer?.invalidate()
             timer = nil
+            reminder?.invalidate()
             pending = nil
+            installOnExit = false
+            announce = false
         }
         updateMenus()
     }
@@ -94,8 +110,8 @@ final class AppUpdateController: NSObject {
             if manual { alert("无法更新", "请将完整的 SplitProxy.app 安装到「应用程序」文件夹后再检查更新。") }
             return
         }
-        if let pending {
-            if manual { confirm(pending) }
+        if pending != nil {
+            if manual { confirm() }
             return
         }
         if checking {
@@ -106,8 +122,8 @@ final class AppUpdateController: NSObject {
         notify = manual
         errorMessage = nil
         updateMenus()
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Result { try engine.check() }
+        DispatchQueue.global(qos: .utility).async { [weak self, github] in
+            let result = Result { try engine.check(using: github) }
             DispatchQueue.main.async { [weak self] in self?.complete(result) }
         }
     }
@@ -118,7 +134,14 @@ final class AppUpdateController: NSObject {
         switch result {
         case .success(let next):
             if let next {
-                if notify { confirm(next) } else { pending = next }
+                pending = next
+                installOnExit = automatic
+                if notify {
+                    confirm()
+                } else {
+                    announce = true
+                    offerWhenActive()
+                }
             } else if notify, let engine {
                 alert("已是最新版本", "当前版本 v\(engine.installed.version)，没有更高的正式发布版。")
             }
@@ -129,14 +152,44 @@ final class AppUpdateController: NSObject {
         updateMenus()
     }
 
-    private func confirm(_ next: AppUpdateEngine.Pending) {
-        let modal = NSAlert()
-        modal.messageText = "SplitProxy v\(next.identity.version) 已下载并验证"
-        modal.informativeText = "更新会在正常退出时安装，下次启动生效。现在的代理连接会保持不变。"
-        modal.addButton(withTitle: "退出时安装")
-        modal.addButton(withTitle: "取消本次更新")
-        pending = modal.runModal() == .alertFirstButtonReturn ? next : nil
+    // Don't bring an inactive application forward for a scheduled check.
+    func offerWhenActive() {
+        guard !stopped, announce, NSApp.isActive, NSApp.keyWindow != nil, NSApp.modalWindow == nil else { return }
+        confirm()
+    }
+
+    private func confirm() {
+        guard let pending else { return }
+        announce = false
+        reminder?.invalidate()
+        switch prompt(pending.identity.version) {
+        case .onExit: installOnExit = true
+        case .later:
+            installOnExit = false
+            reminder = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: false) { [weak self] _ in
+                self?.announce = true
+                self?.offerWhenActive()
+            }
+        case .now:
+            installOnExit = true
+            restart = true
+            NSApp.terminate(nil)
+        }
         updateMenus()
+    }
+
+    private static func ask(version: AppVersion) -> Choice {
+        let modal = NSAlert()
+        modal.messageText = "SplitProxy v\(version) 已下载并验证"
+        modal.informativeText = "退出时更新可保留当前连接。立即更新会关闭代理并重启应用，请先保存更改。"
+        modal.addButton(withTitle: "退出时更新")
+        modal.addButton(withTitle: "立即更新并重启")
+        modal.addButton(withTitle: "稍后提醒").keyEquivalent = "\u{1b}"
+        switch modal.runModal() {
+        case .alertFirstButtonReturn: return .onExit
+        case .alertSecondButtonReturn: return .now
+        default: return .later
+        }
     }
 
     private func alert(_ title: String, _ message: String) {
@@ -149,13 +202,35 @@ final class AppUpdateController: NSObject {
     func finish(normalExit: Bool) {
         stopped = true
         timer?.invalidate()
+        reminder?.invalidate()
         defer { pending = nil }
-        guard normalExit, let engine, let pending else { return }
+        guard normalExit, installOnExit, let engine, let pending else { return }
         do {
             try engine.install(pending)
             defaults.removeObject(forKey: failureKey)
         } catch {
             defaults.set(error.localizedDescription, forKey: failureKey)
         }
+        // On failure the original is still installed. Reopen it as well if
+        // the user explicitly asked to restart, so the proxy can resume.
+        if restart {
+            do { try Self.relaunchAfterExit(app: engine.app) }
+            catch { defaults.set("无法自动重新打开应用，请手动启动。", forKey: failureKey) }
+        }
+    }
+
+    private static func relaunchAfterExit(app: URL) throws {
+        // Wait for this PID to disappear before the single-instance check in
+        // the next launch. No command text, URLs or options come from the feed.
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", """
+            while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done
+            exec /usr/bin/open "$2"
+            """, "splitproxy-relaunch", String(ProcessInfo.processInfo.processIdentifier), app.path]
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        try helper.run()
     }
 }

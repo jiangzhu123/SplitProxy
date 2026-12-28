@@ -19,9 +19,9 @@ if [[ "$publish" == yes ]]; then
   head="$(git rev-parse HEAD)"
   [[ "$(git branch --show-current)" == main && -z "$(git status --porcelain)" ]] || {
     echo "请先将发布版本提交到 main，保持工作区干净。" >&2; exit 1; }
-  [[ "$(gh api "repos/$repo" --jq .private)" == true &&
+  [[ "$(gh api "repos/$repo" --jq .visibility)" == public &&
      "$(gh api "repos/$repo/commits/main" --jq .sha)" == "$head" ]] || {
-    echo "目标仓库必须为私有，且远程 main 必须与本地提交一致。" >&2; exit 1; }
+    echo "目标仓库必须为公开仓库，且远程 main 必须与本地提交一致。" >&2; exit 1; }
   old="$(gh api "repos/$repo/releases/latest" --jq .tag_name)"
   old_build="$(gh api "repos/$repo/contents/Resources/Info.plist?ref=$old" -H 'Accept: application/vnd.github.raw+json' |
     /usr/bin/python3 -c 'import plistlib,sys;print(plistlib.loads(sys.stdin.buffer.read())["CFBundleVersion"])')"
@@ -40,14 +40,23 @@ fi
 /usr/bin/swiftc -O -target arm64-apple-macosx13.0 Tools/SignUpdate.swift -o build/sign-update
 /usr/bin/ditto -c -k --norsrc --keepParent build/SplitProxy.app "$base.zip"
 ./build/sign-update Resources/UpdatePublicKey "$base.zip"
+/usr/bin/python3 - "$tag" "$base.zip" <<'PY'
+import json, sys
+from pathlib import Path
+archive = Path(sys.argv[2])
+files = [archive, archive.with_suffix(".zip.sig")]
+release = dict(tag_name=sys.argv[1], draft=False, prerelease=False,
+               assets=[dict(name=f.name, size=f.stat().st_size, state="uploaded") for f in files])
+(archive.parent / "SplitProxy-update.json").write_text(json.dumps(release) + "\n")
+PY
 /usr/bin/swiftc -target arm64-apple-macosx13.0 Sources/AppUpdateEngine.swift tests/app_updates.swift -o build/update-tests
 ./build/update-tests
 ./build/update-tests "$base.zip"
-/usr/bin/shasum -a 256 "$base.zip" "$base.zip.sig"
+/usr/bin/shasum -a 256 "$base.zip" "$base.zip.sig" dist/SplitProxy-update.json
 
 if [[ "$publish" == yes ]]; then
   [[ "$(git rev-parse HEAD)" == "$head" && -z "$(git status --porcelain)" ]] || exit 1
-  gh release create "$tag" "$base.dmg" "$base.zip" "$base.zip.sig" \
+  gh release create "$tag" "$base.dmg" "$base.zip" "$base.zip.sig" dist/SplitProxy-update.json \
     --repo "github.com/$repo" --target "$head" --latest --title "SplitProxy $tag" \
-    --notes "适用于 Apple 芯片 Mac，构建 ${build}。首次安装使用 DMG。启用自动更新后，SplitProxy 通过本机已登录的 GitHub CLI 获取私有正式版，验证签名后在正常退出时安装。"
+    --notes "适用于 Apple 芯片 Mac，macOS 13 及以上，构建 ${build}。首次安装请下载 DMG 并拖入「应用程序」。应用为本地签名，未经过 Apple 公证。1.4.1 起可免登录自动或手动更新，无需安装 GitHub CLI。更新包验签后可选择立即重启、退出时更新或稍后提醒。旧版若无法在线更新，请用 DMG 升级一次。"
 fi

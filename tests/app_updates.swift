@@ -3,6 +3,26 @@
 import Foundation
 import CryptoKit
 
+// Intercept every URL during these tests, including the fallback and errors.
+final class ReleaseFixture: URLProtocol, @unchecked Sendable {
+    static var replies: [URL: (Int, Data)] = [:]
+    static var requests: [URL] = []
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        Self.requests.append(url)
+        let anonymous = request.value(forHTTPHeaderField: "Authorization") == nil &&
+            request.value(forHTTPHeaderField: "Cookie") == nil && request.httpMethod == "GET"
+        let (code, bytes) = anonymous ? Self.replies[url] ?? (404, Data()) : (401, Data())
+        let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: bytes)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 @main
 enum AppUpdateTests {
     static let files = FileManager.default
@@ -117,7 +137,41 @@ enum AppUpdateTests {
         try rejected("tamper after download") { try engine.install(damaged) }
         try expect(try AppUpdateEngine.Identity(app: current) == engine.installed, "changed before quit")
         print("PASS version ordering, stable releases, bundle ID, minimum OS, tag, signature and tamper checks")
-        let update = try load(tag)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReleaseFixture.self]
+        config.httpAdditionalHeaders = ["Authorization": "test", "Cookie": "test"]
+        let github = GitHubReleases(configuration: config)
+        let manifest: Data
+        if actual {
+            manifest = try Data(contentsOf: archive.deletingLastPathComponent().appendingPathComponent("SplitProxy-update.json"))
+        } else {
+            let meta = try release(tag)
+            manifest = try JSONSerialization.data(withJSONObject: [
+                "tag_name": tag, "draft": false, "prerelease": false,
+                "assets": meta.assets.map { ["name": $0.name, "size": $0.size, "state": $0.state] as [String: Any] }
+            ])
+        }
+        let link = URL(string: "https://github.com/jiangzhu123/SplitProxy/releases/download/\(tag)/\(name)")!
+        let feed = GitHubReleases.latestURL, fallback = GitHubReleases.apiURL
+        ReleaseFixture.replies = [feed: (404, Data()), fallback: (200, manifest)]
+        try expect(try github.latest().tag_name == tag && ReleaseFixture.requests == [feed, fallback], "REST fallback")
+        ReleaseFixture.replies[fallback] = (429, Data())
+        try rejected("rate limit") { _ = try github.latest() }
+        for url in ["http://github.com/file", "https://github.com.example.org/zip", "https://user@github.com/zip",
+                    "https://github.com:444/zip", "https://example.org"] {
+            try expect(!PublicTransfer.allowed(URL(string: url)!), "unsafe redirect")
+        }
+        try expect(PublicTransfer.allowed(URL(string: "https://release-assets.githubusercontent.com/file")!), "asset redirect")
+        try rejected("unsafe filename") { try github.download(tag: tag, name: "../test", to: dir) }
+        ReleaseFixture.replies[feed] = (200, manifest)
+        try rejected("response size") { _ = try PublicTransfer(limit: 4).fetch(feed, configuration: config) }
+        ReleaseFixture.replies[link] = (200, try Data(contentsOf: archive))
+        ReleaseFixture.replies[link.appendingPathExtension("sig")] = (200, try Data(contentsOf: archive.appendingPathExtension("sig")))
+        ReleaseFixture.requests = []
+        guard let update = try engine.check(using: github) else { throw UpdateFailure("missing public update") }
+        try expect(ReleaseFixture.requests == [feed, link.appendingPathExtension("sig"), link],
+                   "public checking should use only the manifest and signed assets")
+        print("PASS anonymous HTTP, direct manifest without REST, fallback, rate limit, allowed redirects, transfer limits")
         let backup = try engine.install(update)
         try expect(try AppUpdateEngine.Identity(app: current) == target, "failed installation")
         try expect(try AppUpdateEngine.Identity(app: backup) == engine.installed, "failed backup")
