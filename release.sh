@@ -49,5 +49,5 @@ if [[ "$publish" == yes ]]; then
   [[ "$(git rev-parse HEAD)" == "$head" && -z "$(git status --porcelain)" ]] || exit 1
   gh release create "$tag" "$base.dmg" "$base.zip" "$base.zip.sig" \
     --repo "github.com/$repo" --target "$head" --latest --title "SplitProxy $tag" \
-    --notes "适用于 Apple 芯片 Mac，构建 $build。首次安装使用 DMG。启用自动更新后，SplitProxy 通过本机已登录的 GitHub CLI 获取私有正式版，验证签名后在正常退出时安装。"
+    --notes "适用于 Apple 芯片 Mac，构建 ${build}。首次安装使用 DMG。启用自动更新后，SplitProxy 通过本机已登录的 GitHub CLI 获取私有正式版，验证签名后在正常退出时安装。"
 fi
