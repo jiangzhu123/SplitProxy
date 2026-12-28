@@ -2,7 +2,9 @@
 """Local backend and profile/subscription manager for SplitProxy.app (127.0.0.1:9098)."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import datetime
+import fcntl
 import hashlib
 import http.server
 import json
@@ -26,6 +28,10 @@ MIHOMO_API = "http://127.0.0.1:9097"
 DEFAULT_NET_SERVICE = "Wi-Fi"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from splitproxy_selection import Ranking, pools
+
 DATA_DIR = Path(os.environ.get("SPLITPROXY_DATA_DIR") or (Path.home() / "Library" / "Application Support" / "SplitProxy"))
 PROFILES_DIR = DATA_DIR / "profiles"
 PROFILE_INDEX = PROFILES_DIR / "index.json"
@@ -160,7 +166,11 @@ SUPPORTED_CLASH_TYPES = {
     "ss", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls", "socks5", "http", "wireguard"
 }
 
-CONFIG_LOCK = threading.Lock()
+CONFIG_LOCK = threading.RLock()
+# Never infer permission to forward from an old runtime.yaml or a saved preference.
+# Startup enables forwarding only after macOS confirms the system proxy.
+MASTER_ENABLED = False
+ROUTER_KEY = DATA_DIR / "router.key"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -779,7 +789,7 @@ def profile_hosts(pid, content=None):
                 save_profile_index(idx)
                 if pid == idx.get("activeProfileId"):
                     try:
-                        rebuild_runtime_yaml(hot_reload=True, require_reload=True)
+                        rebuild_runtime_yaml(hot_reload=True)
                     except Exception:
                         profile.clear()
                         profile.update(original)
@@ -811,7 +821,7 @@ def safe_profile_list(index_data):
 def load_whitelist():
     if WL_PATH.is_file():
         raw = json.loads(WL_PATH.read_text(encoding="utf-8")).get("apps", [])
-        return [a for a in raw if isinstance(a, str) and Path(a).is_dir()]
+        return [a for a in raw if is_valid_app_path(a)]
     return [a for a in DEFAULT_APPS if Path(a).is_dir()]
 
 
@@ -834,6 +844,9 @@ def normalize_settings(raw):
     if merged["mixedPort"] == merged["cliPort"]:
         merged["mixedPort"] = 7897
         merged["cliPort"] = 7898
+
+    if isinstance(raw.get("systemProxyEnabled"), bool):
+        merged["systemProxyEnabled"] = raw["systemProxyEnabled"]
 
     if "allowLan" in raw:
         merged["allowLan"] = bool(raw.get("allowLan"))
@@ -892,8 +905,10 @@ def load_settings():
 
 def save_settings(data):
     clean = normalize_settings(data)
-    SETTINGS_PATH.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(SETTINGS_PATH, 0o600)
+    tmp = SETTINGS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SETTINGS_PATH)
     return clean
 
 
@@ -988,34 +1003,99 @@ def compute_internal_ports(mixed_port, cli_port):
     return ports[0], ports[1]
 
 
-def extra_proc_names_for_apps(apps):
-    names = []
-    app_set = set(apps or [])
-    if "/Applications/ChatGPT.app" in app_set:
-        names.extend(["ChatGPT for Chrome", "codex", "SkyComputerUseService", "SkydiveHelper", "Skydive"])
-    if "/Applications/Antigravity.app" in app_set:
-        names.append("agy")
-    return names
+def standalone_helpers(app):
+    """Associate only installed, known executables, never an arbitrary matching basename."""
+    home = Path.home()
+    name = Path(app).name
+    paths = []
+    if name == "Antigravity.app":
+        paths = [home / ".gemini/bin/agy", home / ".local/bin/agy"]
+    elif name in ("ChatGPT.app", "Codex.app"):
+        for prefix in (Path("/usr/local"), Path("/opt/homebrew"), home / ".local"):
+            paths.append(prefix / "bin/codex")
+            vendor = prefix / "lib/node_modules/@openai/codex/node_modules/@openai"
+            paths.extend(vendor.glob("codex-darwin-*/vendor/*/bin/codex"))
+    return sorted({str(p.resolve()) for p in paths if p.is_file()
+                   and p.resolve().name in ("agy", "codex") and ".app/" not in str(p.resolve())})
 
 
-def write_router_config(apps, settings):
+def route_user(target):
+    # Stable across node reordering. No raw node names in the router protocol.
+    return "r" + hashlib.sha256(target.encode()).hexdigest()[:24]
+
+
+def route_catalog(cfg=None):
+    if cfg is None:
+        if not RUNTIME_CFG.is_file():
+            return []
+        cfg = json.loads(RUNTIME_CFG.read_text(encoding="utf-8"))
+    groups = cfg.get("proxy-groups") or []
+    return list(groups[0]["proxies"]) if groups and not any(
+        n.get("name") == "占位节点" for n in cfg.get("proxies", [])) else []
+
+
+def profile_key():
+    return load_profile_index().get("activeProfileId") or ""
+
+
+def read_bindings():
+    if not WL_PATH.is_file():
+        return {}
+    return json.loads(WL_PATH.read_text(encoding="utf-8")).get("routesByProfile", {})
+
+
+def current_routes():
+    return read_bindings().get(profile_key(), {})
+
+
+def app_snapshot():
+    with CONFIG_LOCK:
+        apps, selected, fp = list_installed_apps()
+        targets = route_catalog()
+        routes = current_routes()
+        key = profile_key()
+        sig = json.dumps([fp, key, targets, routes], sort_keys=True).encode()
+        return {"apps": apps, "selected": selected, "routes": routes, "profileId": key,
+                "targets": targets, "fingerprint": hashlib.sha256(sig).hexdigest()[:16],
+                "sysproxy": get_sysproxy_status()}
+
+
+def router_password():
+    if not ROUTER_KEY.exists():
+        with ROUTER_KEY.open("x", encoding="ascii") as f:
+            os.chmod(ROUTER_KEY, 0o600)
+            f.write(os.urandom(24).hex())
+    return ROUTER_KEY.read_text(encoding="ascii").strip()
+
+
+def write_router_config(apps, settings, enabled, routes=None):
     st = settings or load_settings()
     mixed_port = int(st.get("mixedPort", 7897))
     cli_port = int(st.get("cliPort", 7898))
     wl_proxy_port, wl_default_port = compute_internal_ports(mixed_port, cli_port)
+    if routes is None:
+        routes = current_routes()
+    valid = set(route_catalog())
+    password = router_password()
     lines = [
         f"listen_port={mixed_port}",
+        f"cli_port={cli_port}",
+        f"enabled={int(enabled)}",
+        f"password={password}",
         f"allow_lan={1 if st.get('allowLan') else 0}",
         f"proxy_port={wl_proxy_port}",
         f"default_port={wl_default_port}",
         f"mode={st.get('routingMode', 'whitelist')}",
     ]
     for app in apps or []:
-        clean_app = str(app).rstrip("/")
-        if clean_app:
-            lines.append(f"path_prefix={clean_app}/")
-    for pname in extra_proc_names_for_apps(apps):
-        lines.append(f"proc_name={pname}")
+        clean_app = str(Path(app).resolve()).rstrip("/")
+        target = routes.get(app)
+        user = "router" if not target else route_user(target) if target in valid else "missing"
+        basic = base64.b64encode(f"{user}:{password}".encode("ascii")).decode("ascii")
+        lines.extend([f"user={user}", f"basic={basic}", f"path_prefix={clean_app}/"])
+        for path in standalone_helpers(app):
+            if "\r" not in path and "\n" not in path:
+                lines.append(f"helper_path={path}")
 
     tmp_path = DATA_DIR / "router.conf.tmp"
     tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1024,26 +1104,22 @@ def write_router_config(apps, settings):
 
 
 def notify_router_reload():
-    if not ROUTER_SOCK.exists():
-        return
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(1.5)
-            s.connect(str(ROUTER_SOCK))
-            s.sendall(b"RELOAD\n")
-            _ = s.recv(128)
-    except OSError:
-        pass
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(2)
+        s.connect(str(ROUTER_SOCK))
+        s.sendall(b"RELOAD\n")
+        if s.recv(128).strip() != b"OK":
+            raise RuntimeError("分流服务未能加载新设置，请检查两个端口是否被占用")
 
 
-def query_router_conns():
+def query_router_conns(recent=False):
     if not ROUTER_SOCK.exists():
         return {}
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(0.5)
             s.connect(str(ROUTER_SOCK))
-            s.sendall(b"CONNS\n")
+            s.sendall(b"RECENT\n" if recent else b"CONNS\n")
             chunks = []
             while True:
                 chunk = s.recv(65536)
@@ -1054,16 +1130,29 @@ def query_router_conns():
         if not raw:
             return {}
         data = json.loads(raw)
+        if recent:
+            return data if isinstance(data, list) else []
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def build_rules(apps, settings=None, custom_rules=None):
+def recent_routes():
+    entries = query_router_conns(recent=True)
+    names = {route_user(n): n for n in route_catalog()}
+    names.update(router="跟随默认", missing="节点已失效 · 暂停")
+    for e in entries:
+        e["target"] = names.get(e.pop("route", ""), "")
+    return entries or []
+
+
+def build_rules(apps, settings=None, custom_rules=None, *, enabled=True, pinned=()):
+    if not enabled:
+        return ["MATCH,DIRECT"]
     st = settings or load_settings()
     mode = st.get("routingMode", "whitelist")
     cli_port = int(st.get("cliPort", 7898))
-    wl_proxy_port, _ = compute_internal_ports(int(st.get("mixedPort", 7897)), cli_port)
+    wl_proxy_port, default_port = compute_internal_ports(int(st.get("mixedPort", 7897)), cli_port)
     crules = load_custom_rules() if custom_rules is None else custom_rules
     bypass_suffixes = extract_custom_bypass_domains(st.get("bypassDomains") or [])
 
@@ -1085,20 +1174,29 @@ def build_rules(apps, settings=None, custom_rules=None):
         rules.append("MATCH,DIRECT")
         return rules
 
+    # A domain rule must never grant a non-listed app permission to use a node.
+    if mode == "whitelist":
+        rules.append(f"IN-PORT,{default_port},DIRECT")
+
+    # Never send a stale app binding through another exit. The two public
+    # ports share these authenticated destinations and the same bypass policy.
+    if pinned:
+        rules.append("IN-USER,missing,REJECT")
+    custom_proxy = []
     for r in crules:
         if not r.get("enabled", True):
             continue
         dest = MAIN_GROUP if r["target"] == "PROXY" else r["target"]
-        if r["type"] in ("IP-CIDR", "IP-CIDR6"):
-            rules.append(f"{r['type']},{r['value']},{dest},no-resolve")
-        else:
-            rules.append(f"{r['type']},{r['value']},{dest}")
+        out = custom_proxy if pinned and r["target"] == "PROXY" else rules
+        suffix = ",no-resolve" if r["type"] in ("IP-CIDR", "IP-CIDR6") else ""
+        out.append(f"{r['type']},{r['value']},{dest}{suffix}")
 
+    rules.extend(pinned)
+    rules.extend(custom_proxy)
     if mode == "global":
         rules.append(f"MATCH,{MAIN_GROUP}")
         return rules
 
-    rules.append(f"IN-PORT,{cli_port},{MAIN_GROUP}")
     rules.append(f"IN-PORT,{wl_proxy_port},{MAIN_GROUP}")
 
     if mode == "smart":
@@ -1116,78 +1214,142 @@ def build_rules(apps, settings=None, custom_rules=None):
 
 def build_proxy_groups(proxies, settings=None):
     st = settings or load_settings()
-    test_url = st.get("testUrl") or "https://cp.cloudflare.com/generate_204"
-    all_names = [p["name"] for p in proxies]
-    pick = lambda kws: [n for n in all_names if any(k in n for k in kws)]
-    sg = pick(("🇸🇬", "新加坡", "SG"))
-    jp = pick(("🇯🇵", "日本", "JP"))
-    tw = pick(("🇹🇼", "台湾", "TW"))
-    us = pick(("🇺🇸", "美国", "US"))
-    kr = pick(("🇰🇷", "韩国", "KR"))
-    uk = pick(("🇬🇧", "英国", "GB", "UK"))
-    hk = pick(("🇭🇰", "香港", "HK"))
+    names = [p["name"] for p in proxies]
+    eligible, regions = pools(names, st.get("favorites", []))
+    # Selectors allow the worker to probe only groups that an app actually uses.
+    groups = {MAIN_GROUP: [FAILOVER_GROUP, AUTO_GROUP, *regions, *names],
+              FAILOVER_GROUP: eligible, AUTO_GROUP: eligible, **regions}
+    return [{"name": name, "type": "select", "proxies": items} for name, items in groups.items()]
 
-    auto_pool = []
-    for bucket, lim in ((sg, 3), (jp, 3), (tw, 3), (us, 4), (kr, 2), (uk, 2)):
-        for n in bucket[:lim]:
-            if n not in auto_pool:
-                auto_pool.append(n)
-    if not auto_pool:
-        auto_pool = all_names[:15]
 
-    region_defs = [
-        ("🇸🇬 新加坡 · 自动", sg),
-        ("🇯🇵 日本 · 自动", jp),
-        ("🇺🇸 美国 · 自动", us),
-        ("🇨🇳 台湾 · 自动", tw),
-        ("🇰🇷 韩国 · 自动", kr),
-        ("🇬🇧 英国 · 自动", uk),
-        ("🇭🇰 香港 · 自动", hk),
-    ]
-    region_groups = [
-        {
-            "name": gname,
-            "type": "url-test",
-            "proxies": glist,
-            "url": test_url,
-            "interval": 300,
-            "tolerance": 80,
-            "lazy": True,
-        }
-        for gname, glist in region_defs
-        if glist
-    ]
-    return [
-        {
-            "name": MAIN_GROUP,
-            "type": "select",
-            "proxies": [
-                FAILOVER_GROUP,
-                AUTO_GROUP,
-                *[g["name"] for g in region_groups],
-                *all_names,
-            ],
-        },
-        {
-            "name": FAILOVER_GROUP,
-            "type": "fallback",
-            "proxies": auto_pool,
-            "url": test_url,
-            "interval": 180,
-            "timeout": int(st.get("testTimeout") or 5000),
-            "lazy": False,
-        },
-        {
-            "name": AUTO_GROUP,
-            "type": "url-test",
-            "proxies": auto_pool,
-            "url": test_url,
-            "interval": 300,
-            "tolerance": 80,
-            "lazy": True,
-        },
-        *region_groups,
-    ]
+SELECTION_WAKE = threading.Event()
+SELECTION_EPOCH = 0
+RANKING = Ranking()
+RANKING_KEY = None
+PROBE_REVISION = uuid.uuid4().hex
+ACTIVE_GROUPS = {}
+SELECTION_ERROR = ""
+
+
+def refresh_selection(key=None):
+    # Call under CONFIG_LOCK. An old batch may finish, but cannot change a new profile.
+    global SELECTION_EPOCH, RANKING_KEY, RANKING, SELECTION_ERROR, PROBE_REVISION
+    SELECTION_EPOCH += 1
+    SELECTION_ERROR = ""
+    ACTIVE_GROUPS.clear()
+    if key is not None and key != RANKING_KEY:
+        RANKING_KEY = key
+        PROBE_REVISION = uuid.uuid4().hex
+        RANKING = Ranking()
+    SELECTION_WAKE.set()
+
+
+def selection_status():
+    with CONFIG_LOCK:
+        samples = {name: RANKING.stats(name) for name in RANKING.history}
+        return {"revision": PROBE_REVISION, "active": dict(ACTIVE_GROUPS), "error": SELECTION_ERROR,
+                "samples": {n: s for n, s in samples.items() if s}}
+
+
+def probe_delay(name, st):
+    timeout = st["testTimeout"]
+    query = urllib.parse.urlencode({"url": st["testUrl"], "timeout": timeout})
+    path = "/proxies/" + urllib.parse.quote(name, safe="") + "/delay?" + query
+    try:
+        _, data = mihomo_req("GET", path, timeout=timeout / 1000 + 2)
+        return int(json.loads(data).get("delay") or 0)
+    except urllib.error.HTTPError as err:
+        # A missing node or an unavailable local controller cannot tell us
+        # anything about the node's latency. Let selection_loop retry later.
+        if err.code in (404, 502):
+            raise
+        return 0
+
+
+def selection_round():
+    global SELECTION_ERROR
+    with CONFIG_LOCK:
+        st = load_settings()
+        epoch = SELECTION_EPOCH
+        if not MASTER_ENABLED or st["routingMode"] == "direct":
+            return
+        _, data = mihomo_req("GET", "/proxies", timeout=3)
+        proxies = json.loads(data)["proxies"]
+        selected, assigned = set(load_whitelist()), current_routes()
+        requested = set()
+        if st["routingMode"] != "whitelist" or selected.difference(assigned):
+            requested.add(proxies.get(MAIN_GROUP, {}).get("now"))
+        if st["routingMode"] in ("whitelist", "smart"):
+            requested.update(n for app, n in assigned.items() if app in selected)
+        pools_now = {g["name"]: g["proxies"] for g in
+                     json.loads(RUNTIME_CFG.read_text(encoding="utf-8"))["proxy-groups"][1:]
+                     if g["name"] in requested and not g["name"].startswith("sp-")
+                     and "占位节点" not in g["proxies"]}
+        ACTIVE_GROUPS.clear()
+        SELECTION_ERROR = ""
+        if not pools_now:
+            return
+        now = {g: proxies.get(g, {}).get("now") for g in pools_now}
+        batch = RANKING.plan(pools_now, now, st.get("favorites", []))
+        for g, candidates in pools_now.items():
+            ACTIVE_GROUPS[g] = {"current": now[g], "total": len(candidates), "probing": True}
+
+    def probe(name):
+        with CONFIG_LOCK:
+            if epoch != SELECTION_EPOCH or not MASTER_ENABLED:
+                return
+        value = probe_delay(name, st)
+        with CONFIG_LOCK:
+            if epoch == SELECTION_EPOCH and MASTER_ENABLED:
+                RANKING.record(name, value)
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        list(workers.map(probe, batch))
+        with CONFIG_LOCK:
+            if epoch != SELECTION_EPOCH:
+                return
+            verify = set()
+            for g, candidates in pools_now.items():
+                winner = RANKING.best(candidates)
+                if winner and winner != now[g]:
+                    verify.add(winner)
+                if now[g] in candidates and not RANKING.stats(now[g]).get("latest"):
+                    verify.add(now[g])
+        list(workers.map(probe, verify))
+    with CONFIG_LOCK:
+        if epoch != SELECTION_EPOCH or not MASTER_ENABLED:
+            return
+        for g, candidates in pools_now.items():
+            chosen = RANKING.choose(candidates, now[g], fallback=(g == FAILOVER_GROUP))
+            if chosen and chosen != now[g]:
+                path = "/proxies/" + urllib.parse.quote(g, safe="")
+                mihomo_req("PUT", path, {"name": chosen}, timeout=3)
+            ACTIVE_GROUPS[g].update(current=chosen, probing=False,
+                                    tested=sum(bool(RANKING.samples(n)) for n in candidates))
+
+
+def selection_loop():
+    global SELECTION_ERROR
+    while True:
+        SELECTION_WAKE.wait(45)
+        SELECTION_WAKE.clear()
+        try:
+            selection_round()
+        except Exception as exc:
+            with CONFIG_LOCK:
+                ACTIVE_GROUPS.clear()
+                SELECTION_ERROR = "优选暂不可用，稍后重试 · " + type(exc).__name__
+
+
+def disconnect_default():
+    """Changing the main selector leaves direct and pinned sessions untouched."""
+    _, raw = mihomo_req("GET", "/connections", timeout=3)
+    for conn in json.loads(raw).get("connections") or []:
+        if MAIN_GROUP in (conn.get("chains") or []) and conn.get("id"):
+            try:
+                mihomo_req("DELETE", "/connections/" + urllib.parse.quote(conn["id"], safe=""), timeout=2)
+            except OSError:
+                pass
 
 
 def mihomo_req(method, path, payload=None, timeout=8):
@@ -1202,7 +1364,9 @@ def mihomo_req(method, path, payload=None, timeout=8):
         return resp.status, resp.read()
 
 
-def rebuild_runtime_yaml(hot_reload=True, close_connections=False, require_reload=False):
+def rebuild_runtime_yaml(hot_reload=True, close_connections=False, *, enabled=None):
+    if enabled is None:
+        enabled = MASTER_ENABLED
     ensure_dirs()
     st = load_settings()
     idx = load_profile_index()
@@ -1224,8 +1388,29 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False, require_reloa
     crules = load_custom_rules()
     dns_list = st.get("dnsServers") or ["223.5.5.5", "119.29.29.29"]
     bypass_suffixes = extract_custom_bypass_domains(st.get("bypassDomains") or [])
-    allow_lan = bool(st.get("allowLan", False))
-    bind_addr = "*" if allow_lan else "127.0.0.1"
+    forwarding = enabled and st["routingMode"] != "direct"
+    groups = build_proxy_groups(proxies, settings=st)
+    pinned = []
+    password = router_password()
+    users = [{"username": "router", "password": password}]
+    if forwarding and st["routingMode"] in ("whitelist", "smart"):
+        users.append({"username": "missing", "password": password})
+        for target in groups[0]["proxies"]:
+            username = route_user(target)
+            users.append({"username": username, "password": password})
+            # Avoid embedding a subscription name containing rule separators.
+            dest = target
+            if any(c in target for c in ",\r\n"):
+                dest = "sp-" + username
+                groups.append({"name": dest, "type": "select", "proxies": [target]})
+            pinned.append(f"IN-USER,{username},{dest}")
+    # The router owns BOTH public ports. The private proxy route requires a
+    # local credential, so pointing a different application at 17897 cannot opt it in.
+    listeners = [{"name": "wl-default", "type": "mixed", "port": wl_default_port, "listen": "127.0.0.1"}]
+    if forwarding:
+        listeners.append({"name": "wl-proxy", "type": "mixed", "port": wl_proxy_port,
+                          "listen": "127.0.0.1", "udp": False,
+                          "users": users})
     # Resolve mapped entrances independently of a VPN's virtual system resolver.
     # Keep the user's existing system DNS for direct traffic and intranet domains.
     proxy_dns = dns_list
@@ -1250,30 +1435,26 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False, require_reloa
         "socks-port": 0,
         "redir-port": 0,
         "tproxy-port": 0,
-        "allow-lan": allow_lan,
-        "bind-address": bind_addr,
+        "allow-lan": False,
+        "bind-address": "127.0.0.1",
         "mode": "rule",
         "find-process-mode": "off",
         "tcp-concurrent": True,
         "unified-delay": True,
         "keep-alive-idle": 15,
         "keep-alive-interval": 15,
-        "external-controller": "127.0.0.1:9097",
-        "listeners": [
-            {"name": "cli-mixed", "type": "mixed", "port": int(st["cliPort"]), "listen": bind_addr},
-            {"name": "wl-proxy", "type": "mixed", "port": wl_proxy_port, "listen": "127.0.0.1"},
-            {"name": "wl-default", "type": "mixed", "port": wl_default_port, "listen": "127.0.0.1"},
-        ],
+        "external-controller": urllib.parse.urlsplit(MIHOMO_API).netloc,
+        "listeners": listeners,
         "tun": {"enable": False, "auto-route": False, "auto-detect-interface": False},
         "dns": dns_cfg,
         "geo-auto-update": False,
         "log-level": st.get("logLevel", "info"),
         "ipv6": False,
         "proxies": proxies,
-        "proxy-groups": build_proxy_groups(proxies, settings=st),
-        "rules": build_rules(apps, settings=st, custom_rules=crules),
+        "proxy-groups": groups,
+        "rules": build_rules(apps, settings=st, custom_rules=crules, enabled=forwarding, pinned=pinned),
     }
-
+    old_router = ROUTER_CFG.read_bytes() if ROUTER_CFG.is_file() else None
     old_cfg = RUNTIME_CFG.read_text(encoding="utf-8") if RUNTIME_CFG.is_file() else None
     saved_choice = None
     if hot_reload:
@@ -1288,41 +1469,52 @@ def rebuild_runtime_yaml(hot_reload=True, close_connections=False, require_reloa
             except Exception:
                 pass
 
+    # Recovery can start a new core at any point. Publish only a complete,
+    # validated file, and keep the last good runtime intact on check errors.
+    candidate = RUNTIME_CFG.with_suffix(".pending.yaml")
+    published = False
     try:
-        RUNTIME_CFG.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.chmod(RUNTIME_CFG, 0o600)
-
+        candidate.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(candidate, 0o600)
         check = subprocess.run(
-            [MIHOMO_BIN, "-t", "-d", str(DATA_DIR), "-f", str(RUNTIME_CFG)],
+            [MIHOMO_BIN, "-t", "-d", str(DATA_DIR), "-f", str(candidate)],
             capture_output=True, text=True, timeout=10,
         )
         if check.returncode != 0:
             raise RuntimeError("Mihomo 配置校验失败，已拒绝写入不兼容的节点或规则")
-
-        write_router_config(apps, st)
+        os.replace(candidate, RUNTIME_CFG)
+        published = True
 
         if hot_reload:
             try:
                 mihomo_req("PUT", "/configs?force=true", {"path": str(RUNTIME_CFG)}, timeout=8)
-                if saved_choice:
-                    valid_choices = set(cfg["proxy-groups"][0]["proxies"])
-                    if saved_choice in valid_choices:
-                        qgroup = urllib.parse.quote(MAIN_GROUP, safe="")
-                        mihomo_req("PUT", f"/proxies/{qgroup}", {"name": saved_choice}, timeout=4)
-            except Exception:
-                if require_reload:
-                    raise RuntimeError("内核未确认加载，已回退域名映射")
+            except Exception as exc:
+                raise RuntimeError("内核未确认加载配置") from exc
+            if saved_choice and saved_choice in cfg["proxy-groups"][0]["proxies"]:
+                qgroup = urllib.parse.quote(MAIN_GROUP, safe="")
+                mihomo_req("PUT", f"/proxies/{qgroup}", {"name": saved_choice}, timeout=4)
+
+        write_router_config(apps, st, forwarding)
+        if hot_reload:
             notify_router_reload()
             if close_connections:
-                try:
-                    mihomo_req("DELETE", "/connections", timeout=3)
-                except Exception:
-                    pass
+                mihomo_req("DELETE", "/connections", timeout=3)
+            refresh_selection((active_id, st["testUrl"], st["testTimeout"],
+                               hashlib.sha256(json.dumps(proxies, sort_keys=True).encode()).digest()))
     except Exception:
-        if old_cfg is not None:
-            RUNTIME_CFG.write_text(old_cfg, encoding="utf-8")
-            os.chmod(RUNTIME_CFG, 0o600)
+        if published and old_cfg is not None:
+            candidate.write_text(old_cfg, encoding="utf-8")
+            os.chmod(candidate, 0o600)
+            os.replace(candidate, RUNTIME_CFG)
+        if old_router is not None and ROUTER_CFG.read_bytes() != old_router:
+            temp = ROUTER_CFG.with_suffix(".tmp")
+            temp.write_bytes(old_router)
+            os.replace(temp, ROUTER_CFG)
+            if hot_reload:
+                notify_router_reload()
         raise
+    finally:
+        candidate.unlink(missing_ok=True)
 
 
 def upsert_profile(name, source_type, nodes, url="", user_agent="", use_proxy=False, profile_id=None, activate=True, hot_reload=True, userinfo=None):
@@ -1371,8 +1563,11 @@ def fetch_subscription_url(url, user_agent="clash-verge/v2.5.10", use_proxy=Fals
         headers["User-Agent"] = user_agent
     req = urllib.request.Request(url.strip(), headers=headers)
     if use_proxy:
-        cli_port = int(load_settings()["cliPort"])
-        proxy_url = f"http://127.0.0.1:{cli_port}"
+        st = load_settings()
+        if not MASTER_ENABLED or st["routingMode"] == "direct":
+            raise ValueError("请先开启系统代理，或取消订阅的代理下载选项")
+        port, _ = compute_internal_ports(st["mixedPort"], st["cliPort"])
+        proxy_url = f"http://router:{router_password()}@127.0.0.1:{port}"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
     else:
         opener = OPENER
@@ -1452,7 +1647,7 @@ def _owns_proxy(proxy_dict, expected_port):
     )
 
 
-def get_sysproxy_status():
+def _network_proxy_status():
     st = load_settings()
     expected_port = str(int(st["mixedPort"]))
     svc = detect_active_network_service()
@@ -1461,41 +1656,194 @@ def get_sysproxy_status():
     k = _query_proxy_dict("-getsocksfirewallproxy", svc)
     on = _owns_proxy(w, expected_port) and _owns_proxy(s, expected_port)
     socks_on = _owns_proxy(k, expected_port)
-    return {"enabled": on, "socksEnabled": socks_on, "service": svc, "server": w.get("Server", ""), "port": w.get("Port", ""), "expectedPort": expected_port}
+    return {"enabled": on and socks_on, "socksEnabled": socks_on, "service": svc, "server": w.get("Server", ""), "port": w.get("Port", ""), "expectedPort": expected_port}
+
+
+def get_sysproxy_status():
+    with CONFIG_LOCK:
+        status = _network_proxy_status()
+        status["enabled"] = MASTER_ENABLED and status["enabled"]
+        return status
+
+
+def _networksetup(*args):
+    proc = subprocess.run(["/usr/sbin/networksetup", *args], capture_output=True, text=True, timeout=8)
+    if proc.returncode:
+        raise RuntimeError((proc.stderr or proc.stdout or "无法更改系统代理").strip())
+
+
+def _set_network_proxy(enabled, st):
+    port = str(st["mixedPort"])
+    active = detect_active_network_service()
+    kinds = ("webproxy", "securewebproxy", "socksfirewallproxy")
+    if enabled:
+        for kind in kinds:
+            _networksetup("-set" + kind, active, HOST, port)
+        _networksetup("-setproxybypassdomains", active, *(st["bypassDomains"] or DEFAULT_BYPASS_DOMAINS))
+        if not _network_proxy_status()["enabled"]:
+            raise RuntimeError("macOS 尚未确认 HTTP、HTTPS 和 SOCKS 三项系统代理均已开启")
+    else:
+        # Never switch off another client's proxies, even on a partially shared service.
+        for svc in dict.fromkeys([active, *(v for v, _ in list_physical_network_services())]):
+            for kind in kinds:
+                flag = "-get" + kind
+                if _owns_proxy(_query_proxy_dict(flag, svc), port):
+                    _networksetup("-set" + kind + "state", svc, "off")
+                    if _owns_proxy(_query_proxy_dict(flag, svc), port):
+                        raise RuntimeError(f"{svc} 的 {kind} 尚未关闭")
+
+
+def _disable_forwarding(st):
+    global MASTER_ENABLED
+    MASTER_ENABLED = False
+    # Revoke in the router first, including idle CONNECT/SOCKS tunnels. The
+    # core is also reset, so a stale explicit proxy never gets a second path.
+    try:
+        write_router_config(load_whitelist(), st, False)
+        notify_router_reload()
+    finally:
+        try:
+            rebuild_runtime_yaml(close_connections=True, enabled=False)
+        except Exception:
+            mihomo_req("PATCH", "/configs", {"mode": "direct"}, timeout=3)
+            mihomo_req("DELETE", "/connections", timeout=3)
+            raise
 
 
 def set_sysproxy(enabled):
-    st = load_settings()
-    port_str = str(int(st["mixedPort"]))
-    bypass = st.get("bypassDomains") or DEFAULT_BYPASS_DOMAINS
-    active_svc = detect_active_network_service()
-    if enabled:
-        cmds = [
-            ["/usr/sbin/networksetup", "-setwebproxy", active_svc, "127.0.0.1", port_str],
-            ["/usr/sbin/networksetup", "-setsecurewebproxy", active_svc, "127.0.0.1", port_str],
-            ["/usr/sbin/networksetup", "-setsocksfirewallproxy", active_svc, "127.0.0.1", port_str],
-            ["/usr/sbin/networksetup", "-setproxybypassdomains", active_svc, *bypass],
-        ]
-        for cmd in cmds:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
-            if proc.returncode != 0:
-                raise RuntimeError((proc.stderr or proc.stdout or "networksetup failed").strip())
-    else:
-        targets = [active_svc]
-        for svc, _ in list_physical_network_services():
-            if svc in targets:
-                continue
-            if any(
-                _owns_proxy(_query_proxy_dict(flag, svc), port_str)
-                for flag in ("-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy")
-            ):
-                targets.append(svc)
-        for svc in targets:
-            for flag in ("-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"):
-                proc = subprocess.run(["/usr/sbin/networksetup", flag, svc, "off"], capture_output=True, text=True, timeout=8)
-                if proc.returncode != 0:
-                    raise RuntimeError((proc.stderr or proc.stdout or "networksetup failed").strip())
-    return get_sysproxy_status()
+    global MASTER_ENABLED
+    with CONFIG_LOCK:
+        st = load_settings()
+        if enabled:
+            try:
+                _set_network_proxy(True, st)
+                rebuild_runtime_yaml(close_connections=True, enabled=True)
+                MASTER_ENABLED = True
+                save_settings(dict(st, systemProxyEnabled=True))
+            except Exception:
+                try:
+                    _disable_forwarding(st)
+                finally:
+                    _set_network_proxy(False, st)
+                raise
+        else:
+            try:
+                _disable_forwarding(st)
+            finally:
+                save_settings(dict(st, systemProxyEnabled=False))
+                _set_network_proxy(False, st)
+        return get_sysproxy_status()
+
+
+def resume_backend():
+    """A replacement panel must never claim system proxy settings on startup."""
+    global MASTER_ENABLED
+    with CONFIG_LOCK:
+        st = load_settings()
+        resume = bool(st.get("systemProxyEnabled")) and _network_proxy_status()["enabled"]
+        if resume:
+            # Verify the stored policy and resynchronize any interrupted edit.
+            rebuild_runtime_yaml(enabled=True)
+            MASTER_ENABLED = True
+            reconcile_sysproxy()
+        else:
+            try:
+                _disable_forwarding(st)
+            finally:
+                save_settings(dict(st, systemProxyEnabled=False))
+                _set_network_proxy(False, st)
+
+
+def reconcile_sysproxy():
+    # Triggered by the native SystemConfiguration observer, including switches
+    # between Wi-Fi and Ethernet or a manual change in System Settings.
+    with CONFIG_LOCK:
+        if MASTER_ENABLED and not _network_proxy_status()["enabled"]:
+            return set_sysproxy(False)
+        return get_sysproxy_status()
+
+
+def apply_whitelist(apps, routes=None, profile_id=None):
+    with CONFIG_LOCK:
+        if not isinstance(apps, list) or len(apps) > 512:
+            raise ValueError("白名单最多支持 512 个应用")
+        for app in apps:
+            if not is_valid_app_path(app):
+                raise ValueError(f"非法或不存在的应用路径: {app}")
+        clean = list(dict.fromkeys(apps))
+        key = profile_key()
+        if profile_id is not None and profile_id != key:
+            raise ValueError("当前订阅已变化，请刷新后再保存")
+        bindings = read_bindings()
+        previous_routes = bindings.get(key, {})
+        updated = dict(previous_routes)
+        if routes is not None:
+            if not isinstance(routes, dict):
+                raise ValueError("应用节点格式错误")
+            catalog = set(route_catalog())
+            for path in clean:
+                target = routes.get(path)
+                if target in (None, ""):
+                    updated.pop(path, None)
+                elif isinstance(target, str) and (target in catalog or previous_routes.get(path) == target):
+                    updated[path] = target
+                else:
+                    raise ValueError("指定节点不在当前订阅中，请重新选择")
+        if updated:
+            bindings[key] = updated
+        else:
+            bindings.pop(key, None)
+        # No core reload is needed: both ports share the same C policy. The
+        # router atomically invalidates the old generation on a policy change.
+        previous = load_whitelist()
+        st = load_settings()
+        enabled = MASTER_ENABLED and st["routingMode"] != "direct"
+        write_router_config(clean, st, enabled, updated)
+        try:
+            notify_router_reload()
+            tmp = WL_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"apps": clean, "routesByProfile": bindings}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, WL_PATH)
+            refresh_selection()
+        except Exception:
+            write_router_config(previous, st, enabled, previous_routes)
+            notify_router_reload()
+            raise
+        return clean
+
+
+def apply_settings(payload):
+    with CONFIG_LOCK:
+        old = load_settings()
+        merged = dict(old)
+        for key in DEFAULT_SETTINGS:
+            if key != "favorites" and key in payload:
+                merged[key] = payload[key]
+        if int(merged["mixedPort"]) == int(merged["cliPort"]):
+            raise ValueError("系统代理端口与终端代理端口不能相同")
+        updated = normalize_settings(merged)
+        network_changed = any(old[k] != updated[k] for k in ("mixedPort", "bypassDomains"))
+        active = MASTER_ENABLED and _network_proxy_status()["enabled"]
+        reconfigure = network_changed and active
+        if MASTER_ENABLED and not active:
+            set_sysproxy(False)
+            old["systemProxyEnabled"] = updated["systemProxyEnabled"] = False
+        if reconfigure and old["mixedPort"] != updated["mixedPort"]:
+            _set_network_proxy(False, old)
+        try:
+            saved = save_settings(updated)
+            reset = any(old[k] != saved[k] for k in ("routingMode", "mixedPort", "cliPort", "allowLan"))
+            rebuild_runtime_yaml(close_connections=reset or bool(payload.get("closeConnections")))
+            if reconfigure:
+                _set_network_proxy(True, saved)
+            return saved
+        except Exception:
+            save_settings(old)
+            rebuild_runtime_yaml(close_connections=True)
+            if reconfigure:
+                _set_network_proxy(True, old)
+            raise
 
 
 def parse_log_line(raw_line):
@@ -1512,17 +1860,28 @@ def parse_log_line(raw_line):
 
 def read_mihomo_logs(level="", search="", limit=300):
     st = load_settings()
-    if not MIHOMO_LOG_PATH.is_file():
-        return {"entries": [], "totalLines": 0, "fileSize": 0, "logLevel": st.get("logLevel", "info")}
-    fsize = MIHOMO_LOG_PATH.stat().st_size
+    # The writer holds an exclusive flock on the same inode while rotating.
+    # Read at most 512 KiB, spanning the boundary even for split UTF-8 lines.
     max_bytes = 512 * 1024
-    with MIHOMO_LOG_PATH.open("rb") as fh:
-        if fsize > max_bytes:
-            fh.seek(fsize - max_bytes)
-        text = fh.read().decode("utf-8", errors="replace")
-    lines = text.splitlines()
-    if fsize > max_bytes and lines:
-        lines = lines[1:]
+    previous = MIHOMO_LOG_PATH.with_suffix(".log.1")
+    fsize, data = 0, b""
+    if MIHOMO_LOG_PATH.is_file():
+        with MIHOMO_LOG_PATH.open("rb") as current:
+            fcntl.flock(current, fcntl.LOCK_SH)
+            fsize = current.seek(0, os.SEEK_END)
+            current.seek(max(0, fsize - max_bytes))
+            data = current.read(max_bytes)
+            if previous.is_file() and not previous.is_symlink():
+                with previous.open("rb") as old:
+                    old_size = old.seek(0, os.SEEK_END)
+                    fsize += old_size
+                    remaining = max_bytes - len(data)
+                    if remaining:
+                        old.seek(max(0, old_size - remaining))
+                        data = old.read(remaining) + data
+    if fsize > max_bytes:
+        data = data.partition(b"\n")[2]
+    lines = data.decode("utf-8", errors="replace").splitlines()
     lvl_filter = level.strip().lower()
     q_filter = search.strip().lower()
     entries = []
@@ -1544,21 +1903,26 @@ def read_mihomo_logs(level="", search="", limit=300):
 
 
 def clear_mihomo_logs():
-    if MIHOMO_LOG_PATH.is_file():
-        os.truncate(MIHOMO_LOG_PATH, 0)
-        os.chmod(MIHOMO_LOG_PATH, 0o600)
+    fd = os.open(MIHOMO_LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as current:
+        fcntl.flock(current, fcntl.LOCK_EX)
+        MIHOMO_LOG_PATH.with_suffix(".log.1").unlink(missing_ok=True)
+        os.ftruncate(current.fileno(), 0)
+        os.fchmod(current.fileno(), 0o600)
 
 
 def app_search_dirs():
-    return [Path("/Applications"), Path.home() / "Applications"]
+    return [Path("/Applications"), Path.home() / "Applications", Path("/System/Applications"),
+            Path("/System/Applications/Utilities"), Path("/Applications/Utilities")]
 
 
 def is_valid_app_path(path_str):
-    if not isinstance(path_str, str) or ".." in path_str:
+    if not isinstance(path_str, str) or any(ch in path_str for ch in "\r\n\0"):
         return False
     p = Path(path_str)
     allowed_parents = {d.resolve() for d in app_search_dirs() if d.is_dir()}
-    return p.suffix == ".app" and p.is_dir() and p.parent.resolve() in allowed_parents
+    return (p.is_absolute() and ".." not in p.parts and p.suffix == ".app" and p.is_dir()
+            and p.parent.resolve() in allowed_parents)
 
 
 def list_installed_apps():
@@ -1664,9 +2028,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length > 0 else None
         headers = {"Content-Type": self.headers.get("Content-Type") or "application/json"} if body is not None else {}
         req = urllib.request.Request(MIHOMO_API + target_path, data=body, headers=headers, method=method)
+        path = urllib.parse.urlsplit(target_path).path
+        delay_req = method == "GET" and path.startswith("/proxies/") and path.endswith("/delay")
+        name = urllib.parse.unquote(path[len("/proxies/"):-len("/delay")]) if delay_req else ""
+        # A queued request for an old subscription must not probe a namesake
+        # in the new one. Check again after I/O before attributing the sample.
+        revision = self.headers.get("X-SplitProxy-Revision")
+        if delay_req:
+            with CONFIG_LOCK:
+                current = PROBE_REVISION
+            revision = revision or current
+            if revision != current:
+                self.send_json(409, {"error": "测速配置已变化"})
+                return
+
+        def sample(value):
+            if not name:
+                return True
+            with CONFIG_LOCK:
+                if revision == PROBE_REVISION:
+                    RANKING.record(name, value)
+                    return True
+            self.send_json(409, {"error": "测速配置已变化"})
+            return False
+
         try:
-            with OPENER.open(req, timeout=10) as resp:
+            with OPENER.open(req, timeout=18 if delay_req else 10) as resp:
                 resp_body = resp.read()
+                if delay_req and not sample(json.loads(resp_body).get("delay", 0)):
+                    return
+                if method == "PUT" and urllib.parse.unquote(path) == "/proxies/" + MAIN_GROUP:
+                    with CONFIG_LOCK:
+                        refresh_selection()
+                    try:
+                        disconnect_default()
+                    except (OSError, ValueError):
+                        pass
                 if method == "GET" and target_path.startswith("/connections") and resp.status == 200 and resp_body:
                     try:
                         data = json.loads(resp_body.decode("utf-8"))
@@ -1686,6 +2083,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 src_port = str(meta.get("sourcePort") or "")
                                 info = rmap.get(src_port) if src_ip in ("127.0.0.1", "::1") else None
                                 if isinstance(info, dict):
+                                    meta["app"] = info.get("app", "")
+                                    meta["routeReason"] = info.get("reason", "")
                                     if not meta.get("process") and info.get("process"):
                                         meta["process"] = info["process"]
                                     if not meta.get("processPath") and info.get("processPath"):
@@ -1693,9 +2092,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     if c.get("rule") == "InPort" and str(c.get("rulePayload") or "") == str(wl_proxy_port):
                                         c["rule"] = "AppWhitelist"
                                         c["rulePayload"] = info.get("app") or info.get("process") or ""
-                                elif c.get("rule") == "InPort" and str(c.get("rulePayload") or "") == str(cli_port):
-                                    if not meta.get("process"):
-                                        meta["process"] = f"CLI (:{cli_port})"
                             resp_body = json.dumps(data, ensure_ascii=False).encode("utf-8")
                     except Exception:
                         pass
@@ -1706,6 +2102,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if resp_body:
                     self.wfile.write(resp_body)
         except urllib.error.HTTPError as err:
+            if err.code not in (404, 502) and not sample(0):
+                return
             err_body = err.read()
             self.send_response(err.code)
             self.send_header("Content-Type", "application/json")
@@ -1713,7 +2111,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             if err_body:
                 self.wfile.write(err_body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The WebView cancelled its request. Never record a second sample.
+            return
         except Exception as exc:
+            # A controller outage must not demote every node in the batch.
             self.send_json(502, {"error": str(exc)})
 
     def do_GET(self):
@@ -1729,8 +2131,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif path == "/api/apps":
-            apps, selected, fingerprint = list_installed_apps()
-            self.send_json(200, {"apps": apps, "selected": selected, "fingerprint": fingerprint, "sysproxy": get_sysproxy_status()})
+            self.send_json(200, app_snapshot())
+        elif path == "/api/selection":
+            self.send_json(200, selection_status())
+        elif path == "/api/routes/recent":
+            self.send_json(200, {"entries": recent_routes()})
         elif path == "/api/app-icon":
             app_name = (qs.get("name") or [""])[0]
             png = get_app_icon_png(app_name)
@@ -1779,6 +2184,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "exportedAt": now_iso(),
                 "settings": load_settings(),
                 "whitelist": load_whitelist(),
+                "routesByProfile": read_bindings(),
                 "customRules": load_custom_rules(),
                 "profilesMeta": safe_profile_list(load_profile_index()),
             }
@@ -1811,58 +2217,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if self.path == "/api/apps":
                 payload = self.read_json_body()
-                apps = payload.get("apps", [])
-                close_conn = bool(payload.get("closeConnections", True))
-                clean_apps, seen = [], set()
-                for a in apps:
-                    if not is_valid_app_path(a):
-                        raise ValueError(f"非法或不存在的应用路径: {a}")
-                    if a not in seen:
-                        seen.add(a)
-                        clean_apps.append(a)
-                with CONFIG_LOCK:
-                    WL_PATH.write_text(json.dumps({"apps": clean_apps}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    os.chmod(WL_PATH, 0o600)
-                    rebuild_runtime_yaml(hot_reload=True, close_connections=close_conn)
-                self.send_json(200, {"ok": True, "apps": clean_apps, "count": len(clean_apps)})
+                clean_apps = apply_whitelist(payload.get("apps"), payload.get("routes"), payload.get("profileId"))
+                self.send_json(200, {"ok": True, "apps": clean_apps, "routes": current_routes(), "count": len(clean_apps),
+                                     "sysproxy": get_sysproxy_status()})
 
             elif self.path == "/api/sysproxy":
                 payload = self.read_json_body()
-                st = set_sysproxy(bool(payload.get("enabled")))
-                self.send_json(200, {"ok": True, "sysproxy": st})
+                enabled = payload.get("enabled")
+                if not isinstance(enabled, bool):
+                    raise ValueError("开关值必须为布尔值")
+                self.send_json(200, {"ok": True, "sysproxy": set_sysproxy(enabled)})
+
+            elif self.path == "/api/sysproxy/reconcile":
+                self.read_json_body()
+                self.send_json(200, {"ok": True, "sysproxy": reconcile_sysproxy()})
 
             elif self.path == "/api/mode":
                 payload = self.read_json_body()
                 mode = str(payload.get("mode") or "").strip().lower()
                 if mode not in VALID_MODES:
                     raise ValueError(f"不支持的代理模式: {mode}")
-                with CONFIG_LOCK:
-                    cur = load_settings()
-                    cur["routingMode"] = mode
-                    saved = save_settings(cur)
-                    rebuild_runtime_yaml(hot_reload=True, close_connections=True)
+                saved = apply_settings({"routingMode": mode})
                 self.send_json(200, {"ok": True, "routingMode": saved["routingMode"], "settings": saved})
 
             elif self.path == "/api/settings":
                 payload = self.read_json_body()
                 if not isinstance(payload, dict):
                     raise ValueError("设置格式无效")
-                with CONFIG_LOCK:
-                    cur = load_settings()
-                    old_mixed = cur["mixedPort"]
-                    old_bypass = list(cur["bypassDomains"])
-                    merged_in = dict(cur)
-                    for k in ("routingMode", "mixedPort", "cliPort", "allowLan", "logLevel", "testUrl", "testTimeout", "autoUpdateHours", "dnsServers", "bypassDomains"):
-                        if k in payload:
-                            merged_in[k] = payload[k]
-                    if int(merged_in.get("mixedPort", 7897)) == int(merged_in.get("cliPort", 7898)):
-                        raise ValueError("系统代理端口与终端代理端口不能相同")
-                    saved = save_settings(merged_in)
-                    sysproxy_before = get_sysproxy_status()
-                    rebuild_runtime_yaml(hot_reload=True, close_connections=bool(payload.get("closeConnections", False)))
-                    if sysproxy_before.get("enabled") or (sysproxy_before.get("port") == str(old_mixed) and (saved["mixedPort"] != old_mixed or saved["bypassDomains"] != old_bypass)):
-                        if sysproxy_before.get("server") == "127.0.0.1" and sysproxy_before.get("port") == str(old_mixed):
-                            set_sysproxy(True)
+                saved = apply_settings(payload)
                 self.send_json(200, {"ok": True, "settings": saved, "lanIps": get_lan_ips(), "sysproxy": get_sysproxy_status()})
 
             elif self.path == "/api/favorites":
@@ -2121,7 +2503,8 @@ class Server(http.server.ThreadingHTTPServer):
 def main():
     ensure_dirs()
     if "--init-only" in sys.argv:
-        rebuild_runtime_yaml(hot_reload=False)
+        ROUTER_KEY.unlink(missing_ok=True)
+        rebuild_runtime_yaml(hot_reload=False, enabled=False)
         return
     if "--seed-shadowrocket" in sys.argv:
         pos = sys.argv.index("--seed-shadowrocket")
@@ -2141,7 +2524,10 @@ def main():
 
     if not RUNTIME_CFG.is_file():
         rebuild_runtime_yaml(hot_reload=False)
+    if "--resume" in sys.argv:
+        resume_backend()
     threading.Thread(target=auto_update_loop, daemon=True).start()
+    threading.Thread(target=selection_loop, daemon=True).start()
     Server((HOST, PORT), Handler).serve_forever()
 
 

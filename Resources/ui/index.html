@@ -227,6 +227,7 @@
       flex-shrink: 0;
     }
     .status-dot.offline { background: var(--red); }
+    .status-dot.idle { background: var(--text-secondary); box-shadow: none; }
     .traffic-line {
       font-size: 11px;
       color: var(--text-secondary);
@@ -477,6 +478,33 @@
     .pill-tag.accent { background: var(--accent-soft); color: var(--accent); }
     .pill-tag.muted { background: var(--control-bg); color: var(--text-secondary); }
 
+    .route-pick {
+      display: flex; gap: 9px; align-items: center; justify-content: space-between;
+      border: 1px solid var(--border); background: var(--control-bg); color: var(--text);
+      font: inherit; font-size: 12px; border-radius: 7px; padding: 6px 9px; cursor: pointer;
+      width: clamp(152px, 23vw, 260px); text-align: left;
+    }
+    .route-pick:hover { background: var(--control-hover); }
+    .route-pick span, .route-choice span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .route-pick.assigned { background: var(--accent-soft); color: var(--sidebar-active-text); }
+    .route-pick.missing { background: var(--red-soft); color: var(--red); }
+    .route-pick svg { flex-shrink: 0; }
+    .route-options { overflow-y: auto; flex: 1; background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; }
+    .route-choice {
+      display: flex; align-items: center; gap: 10px; border: 0; width: 100%; padding: 10px 12px;
+      background: transparent; color: var(--text); cursor: pointer; text-align: left; font: inherit; font-size: 13px;
+    }
+    .route-choice + .route-choice { border-top: 0.5px solid var(--border); }
+    .route-choice:hover { background: var(--sidebar-hover); }
+    .route-choice[aria-pressed=true] { color: var(--sidebar-active-text); background: var(--accent-soft); font-weight: 600; }
+    .route-choice .mark { width: 14px; text-align: center; color: var(--accent); flex-shrink: 0; }
+    .route-choice small { color: var(--text-secondary); margin-left: auto; white-space: nowrap; flex-shrink: 0; }
+    .route-note { font-size: 11.5px; color: var(--text-secondary); line-height: 1.55; }
+    .route-block { padding: 11px 12px 5px; font-size: 11px; color: var(--text-secondary); font-weight: 600; }
+    #selectionNote { margin-top: 10px; }
+    #routeSheet .sheet { height: min(570px, 88vh); min-height: 300px; }
+    .route-strip { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin: 0 0 12px; }
+
     /* Nodes View */
     .strategy-grid {
       display: grid;
@@ -549,6 +577,20 @@
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.10);
     }
 
+    .probe-info, .probe-detail {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .probe-info { margin: 0 0 10px; min-height: 20px; }
+    .probe-detail { border-top: 0.5px solid var(--border); padding-top: 7px; }
+    .probe-detail .partial { color: var(--amber); }
+    .tiny-btn:disabled { opacity: .5; cursor: default; }
     .node-grid {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
@@ -580,6 +622,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 6px;
+      flex-wrap: wrap;
       font-size: 11px;
       color: var(--text-tertiary);
     }
@@ -1042,13 +1085,13 @@
       <div class="sidebar-footer">
         <div class="sysproxy-row">
           <div>
-            <div class="sysproxy-label">系统代理</div>
+            <div class="sysproxy-label">系统代理总开关</div>
             <div class="sysproxy-sub" id="sysProxySub">127.0.0.1:7897</div>
           </div>
-          <button id="sysProxySwitch" class="mac-switch" onclick="toggleSysProxy()" aria-label="切换系统代理"></button>
+          <button id="sysProxySwitch" class="mac-switch" onclick="toggleSysProxy()" role="switch" aria-checked="false" aria-label="系统代理总开关"></button>
         </div>
         <div class="exit-status-box">
-          <div class="exit-line" title="当前实际出口节点">
+          <div class="exit-line" title="默认出口，指定了独立节点的应用以连接监控为准">
             <span id="statusDot" class="status-dot"></span>
             <span id="sidebarExit">连接中...</span>
           </div>
@@ -1075,7 +1118,7 @@
           <!-- Per-view primary actions (strict 1 tinted CTA budget) -->
           <div id="actions-apps" class="topbar-actions">
             <button class="mac-btn" onclick="loadApps(true, true)">刷新</button>
-            <button id="saveAppsBtn" class="mac-btn" disabled onclick="saveApps()">已生效</button>
+            <button id="saveAppsBtn" class="mac-btn" disabled onclick="saveApps()">已保存</button>
           </div>
           <div id="actions-nodes" class="topbar-actions hidden">
             <button class="mac-btn" onclick="selectGroupOption('故障转移')">故障转移</button>
@@ -1110,14 +1153,14 @@
         <section id="tab-apps">
           <div id="appsEnabledSection" class="hidden">
             <div class="group-header">
-              <span>已启用代理（经由当前出口节点）</span>
+              <span id="enabledAppsHeading">应用白名单</span>
               <span id="enabledCountLabel">0 个</span>
             </div>
             <div id="appsEnabledList" class="inset-group"></div>
           </div>
 
           <div class="group-header">
-            <span>直连应用（默认使用系统原生网络）</span>
+            <span id="otherAppsHeading">未勾选的应用</span>
             <span id="directCountLabel">0 个</span>
           </div>
           <div id="appsDirectList" class="inset-group"></div>
@@ -1130,12 +1173,17 @@
             <span id="currentStrategyLabel" style="font-weight:500;">-</span>
           </div>
           <div id="strategyGrid" class="strategy-grid"></div>
+          <div id="selectionNote" class="route-note" aria-live="polite"></div>
 
           <div class="filter-bar">
             <div id="regionPills" class="segmented"></div>
             <label class="chk-label">
               <input id="sortByDelay" type="checkbox" onchange="renderNodes()" /> 按延迟排序
             </label>
+          </div>
+          <div class="probe-info">
+            <span>每个节点测 3 次，显示成功请求的中位延迟。波动为最快与最慢的差值。</span>
+            <button id="retryProbes" class="tiny-btn hidden" onclick="testVisibleNodes(true)">重测异常</button>
           </div>
           <div id="nodeGrid" class="node-grid"></div>
         </section>
@@ -1177,7 +1225,20 @@
 
         <!-- 5. Live Connections -->
         <section id="tab-conns" class="hidden">
-          <div class="table-card">
+          <div class="route-strip">
+            <div class="segmented">
+              <button class="seg-btn active" id="liveBtn" onclick="showRouteLog(false)">实时连接</button>
+              <button class="seg-btn" id="routeLogBtn" onclick="showRouteLog(true)">分流记录</button>
+            </div>
+            <span class="route-note hidden" id="routeLogHint">最近 96 次入口判断，仅保存在内存。实际出口见实时连接。</span>
+          </div>
+          <div class="table-card hidden" id="routeLog">
+            <table>
+              <thead><tr><th>时间</th><th>应用 / 进程</th><th>入口</th><th>识别依据</th><th>分流策略</th></tr></thead>
+              <tbody id="routeLogBody"></tbody>
+            </table>
+          </div>
+          <div class="table-card" id="liveTable">
             <table>
               <thead>
                 <tr>
@@ -1239,7 +1300,7 @@
             <div class="setting-row">
               <div class="setting-label">
                 <strong>终端代理端口（CLI）</strong>
-                <span>供命令行与开发工具使用的独立监听端口，流量固定经由代理出口</span>
+                <span>与系统代理端口共用总开关和应用白名单。未识别的进程在白名单模式下直连。</span>
               </div>
               <div class="setting-ctrl">
                 <input id="setCliPort" class="mac-input" type="number" min="1024" max="65535" style="width:96px;" />
@@ -1248,7 +1309,7 @@
             <div class="setting-row">
               <div class="setting-label">
                 <strong>允许局域网连接（Allow LAN）</strong>
-                <span>开启后同一局域网内的其他设备可通过本机 IP 连接代理</span>
+                <span>仅在系统代理开启并选择智能分流或全局代理时接受局域网连接。</span>
               </div>
               <div class="setting-ctrl">
                 <button id="setAllowLanSwitch" class="mac-switch" onclick="toggleAllowLanUi()" aria-label="允许局域网连接"></button>
@@ -1361,11 +1422,11 @@
               </div>
               <div class="help-item">
                 <div class="help-item-title"><span>第二步：确认代理模式与系统代理</span></div>
-                <div class="help-item-desc">在左侧栏顶部选择路由模式（默认 <strong>应用白名单</strong>），并保持左下角 <strong>系统代理</strong> 开启。退出 SplitProxy 时，应用会自动恢复 macOS 系统代理状态。</div>
+                <div class="help-item-desc">打开左下角的 <strong>系统代理总开关</strong>，选择 <strong>白名单</strong>。关闭总开关会断开已有转发连接。手动指定本机端口的应用随后也会直连。下次启动时沿用上一次开关状态。</div>
               </div>
               <div class="help-item">
                 <div class="help-item-title"><span>第三步：选择出口或勾选应用</span><span class="pill-tag muted">⌘1 · ⌘2</span></div>
-                <div class="help-item-desc">在 <strong>应用代理</strong> 中勾选需要走代理的应用程序后点击保存；在 <strong>节点选择</strong> 中可切换策略组（如 <code>故障转移</code> / <code>自动优选</code> / 地区自动组）或手动点选任意节点。</div>
+                <div class="help-item-desc">在 <strong>应用代理</strong> 中勾选需要走代理的应用程序，点击右侧「跟随默认」可指定节点或自动策略，最后点击保存；在 <strong>节点选择</strong> 中可切换策略组（如 <code>故障转移</code> / <code>自动优选</code> / 地区自动组）或手动点选任意节点。</div>
               </div>
             </div>
           </div>
@@ -1378,7 +1439,7 @@
             <div class="help-card">
               <div class="help-item">
                 <div class="help-item-title"><span>白名单 · 应用白名单（推荐默认）</span><span class="pill-tag accent">适合日常与办公共存</span></div>
-                <div class="help-item-desc">仅已勾选的应用程序与 <strong>终端代理端口（默认 7898）</strong> 走当前出口节点；浏览器及其他未勾选应用一律使用系统原生网络直连，对内网服务零干扰。</div>
+                <div class="help-item-desc">保存后，只有被勾选的应用可以使用节点。未选应用、无法识别的进程均走直连。系统端口与终端端口执行同一份名单。自定义代理规则不能让未勾选的应用使用节点。</div>
               </div>
               <div class="help-item">
                 <div class="help-item-title"><span>智能 · 智能分流</span></div>
@@ -1407,7 +1468,11 @@
               </div>
               <div class="help-item">
                 <div class="help-item-title"><span>策略组说明：故障转移 vs 自动优选</span></div>
-                <div class="help-item-desc"><strong>故障转移（Fallback）</strong>：按顺序优先使用首个可用节点，不可用时自动切换下一节点；<strong>自动优选（URL-Test）</strong>：定时并发测速并自动切换为延迟最低的节点。</div>
+                <div class="help-item-desc"><strong>故障转移</strong> 在当前节点连续失败两次后选择可用节点。<strong>自动优选</strong> 根据最近 5 次测试的延迟中位数、波动和失败次数排序。优先探测收藏并轮换其他节点。只有自动策略被使用时才启动后台测试。</div>
+              </div>
+              <div class="help-item">
+                <div class="help-item-title"><span>手动测速与重测</span></div>
+                <div class="help-item-desc">顶部「测速」只测当前筛选的节点，每个节点请求 3 次。卡片显示成功次数和成功请求的中位延迟。点击「停止」可保留已测完的结果。「重测异常」只复测至少失败过一次的节点。结果在面板中保留 30 分钟，切换订阅或变更测速设置时清除。</div>
               </div>
               <div class="help-item">
                 <div class="help-item-title"><span>节点收藏筛选</span></div>
@@ -1424,7 +1489,7 @@
             <div class="help-card">
               <div class="help-item">
                 <div class="help-item-title"><span>规则生效顺序（从高到低）</span></div>
-                <div class="help-item-desc">① 内置直连基线（localhost、*.local、私网保留网段） → ② <strong>偏好设置</strong> 中填写的自定义旁路域名（自动转为 <code>DOMAIN-SUFFIX</code> 直连） → ③ <strong>分流规则</strong> 页添加的自定义规则（<code>PROXY</code> / <code>DIRECT</code> / <code>REJECT</code>） → ④ 当前路由模式策略。</div>
+                <div class="help-item-desc">关闭总开关时全部直连。白名单模式下先排除未勾选的应用。其余请求按以下顺序处理。① 内置直连基线（localhost、*.local、私网保留网段） → ② <strong>偏好设置</strong> 中填写的自定义旁路域名（自动转为 <code>DOMAIN-SUFFIX</code> 直连） → ③ 白名单和智能分流中的自定义直连与拦截 → ④ 应用指定出口 → ⑤ 普通代理规则与模式策略。</div>
               </div>
               <div class="help-item">
                 <div class="help-item-title"><span>常用规则类型与填写示例</span></div>
@@ -1441,12 +1506,12 @@
             <div class="help-card">
               <div class="help-item">
                 <div class="help-item-title"><span>如何让命令行工具（curl / git / CLI）走代理？</span></div>
-                <div class="help-item-desc">系统菜单栏或「偏好设置」支持一键复制终端代理环境变量（默认监听端口 <code>7898</code>，无论是否勾选终端 App，此端口流量固定经由代理出口）：</div>
+                <div class="help-item-desc">从菜单栏或「偏好设置」复制终端代理命令。默认端口 <code>7898</code> 由总开关控制。白名单模式下，需勾选命令对应的应用并保存。无法识别来源的命令会直连。</div>
                 <div class="help-code">export https_proxy=http://127.0.0.1:7898 http_proxy=http://127.0.0.1:7898 all_proxy=socks5://127.0.0.1:7898 NO_PROXY=localhost,127.0.0.1,::1,.local</div>
               </div>
               <div class="help-item">
                 <div class="help-item-title"><span>Allow LAN（局域网共享）</span></div>
-                <div class="help-item-desc">在 <strong>偏好设置</strong> 开启「允许局域网连接」并保存后，同一局域网下的手机或平板可将 HTTP/SOCKS 代理指向界面显示的本机局域网 IP 与端口。</div>
+                <div class="help-item-desc">开启总开关，在智能分流或全局代理模式下打开「允许局域网连接」并保存。白名单模式仅接受本机应用。</div>
               </div>
             </div>
           </div>
@@ -1504,6 +1569,18 @@
         </section>
       </div>
     </main>
+  </div>
+
+  <div id="routeSheet" class="sheet-backdrop hidden" onclick="if(event.target===this) closeRoutePicker()">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="routeTitle">
+      <div class="sheet-head">
+        <h2 id="routeTitle">选择应用出口</h2>
+        <button class="mac-btn" onclick="closeRoutePicker()">取消</button>
+      </div>
+      <input type="search" class="mac-input" id="routeSearch" placeholder="搜索地区、节点或策略" aria-label="搜索出口" oninput="renderRouteOptions()" />
+      <div class="route-options" id="routeOptions"></div>
+      <div class="route-note">选好后在应用列表保存。固定节点不会随默认出口变化。若节点被移除，该应用的代理请求会暂停，直到重新选择或节点恢复。</div>
+    </div>
   </div>
 
   <!-- macOS Sheet Modal for Adding Custom Rules -->
@@ -1649,28 +1726,35 @@
     const GROUP_MAIN = "代理出口";
     const MIHOMO_PREFIX = "/api/mihomo";
     const MODE_META = {
-      whitelist: { label: "应用白名单", desc: "仅已勾选应用与终端代理端口走代理，其余保持直连" },
+      whitelist: { label: "应用白名单", desc: "仅已勾选应用可使用节点，终端端口也遵循白名单" },
       smart: { label: "智能分流", desc: "本地局域网与常见国内域名直连，海外及未匹配流量走代理" },
       global: { label: "全局代理", desc: "除本地回环、私网网段与旁路域名外，全部流量走代理" },
       direct: { label: "全局直连", desc: "所有流量均直接连接，不经由代理节点" },
     };
     const ALL_TABS = ["apps", "nodes", "rules", "profiles", "conns", "logs", "settings", "help"];
-    const REGIONS = [
-      { id: "all", label: "全部", match: () => true },
-      { id: "fav", label: "★ 收藏", match: n => favoritesSet.has(n) },
-      { id: "us", label: "🇺🇸 美国", match: n => n.includes("🇺🇸") || n.includes("美国") },
-      { id: "jp", label: "🇯🇵 日本", match: n => n.includes("🇯🇵") || n.includes("日本") },
-      { id: "sg", label: "🇸🇬 新加坡", match: n => n.includes("🇸🇬") || n.includes("新加坡") },
-      { id: "tw", label: "🇨🇳 台湾", match: n => n.includes("🇨🇳") || n.includes("🇹🇼") || n.includes("台湾") },
-      { id: "hk", label: "🇭🇰 香港", match: n => n.includes("🇭🇰") || n.includes("香港") },
-      { id: "kr", label: "🇰🇷 韩国", match: n => n.includes("🇰🇷") || n.includes("韩国") },
-      { id: "uk", label: "🇬🇧 英国", match: n => n.includes("🇬🇧") || n.includes("英国") },
-      { id: "other", label: "🌍 其他", match: n => !["🇺🇸","美国","🇯🇵","日本","🇸🇬","新加坡","🇨🇳","🇹🇼","台湾","🇭🇰","香港","🇰🇷","韩国","🇬🇧","英国"].some(k => n.includes(k)) },
-    ];
+    // Use the exact members of the core's regional selectors, including
+    // English region codes and subscription-specific exclusions.
+    let regionFilters = [];
+    function updateRegionFilters() {
+      const known = new Set();
+      regionFilters = [
+        { id: "all", label: "全部", match: () => true },
+        { id: "fav", label: "★ 收藏", match: n => favoritesSet.has(n) },
+      ];
+      for (const group of strategyGroups) {
+        const suffix = " · 自动";
+        if (!group.endsWith(suffix)) continue;
+        const members = new Set(proxiesMap[group]?.all || []);
+        members.forEach(n => known.add(n));
+        regionFilters.push({ id: group, label: group.slice(0, -suffix.length), match: n => members.has(n) });
+      }
+      regionFilters.push({ id: "other", label: "🌍 其他", match: n => !known.has(n) });
+      if (!regionFilters.some(r => r.id === activeRegion)) activeRegion = "all";
+    }
 
     const VIEW_META = {
       apps: { title: "应用代理", sub: "勾选需要走代理的应用程序，未勾选应用保持直连", placeholder: "搜索应用 (⌘F)", search: true },
-      nodes: { title: "节点选择", sub: "点击即可秒切出口节点，策略组支持自动故障转移或测速优选", placeholder: "搜索节点 (⌘F)", search: true },
+      nodes: { title: "节点选择", sub: "点击节点切换默认出口，或选择自动策略", placeholder: "搜索节点 (⌘F)", search: true },
       rules: { title: "分流规则", sub: "管理自定义域名与 IP 分流规则（PROXY / DIRECT / REJECT）", placeholder: "搜索规则 (⌘F)", search: true },
       profiles: { title: "订阅配置", sub: "管理多套节点订阅与本地配置文件，自动保留现有路由策略", placeholder: "", search: false },
       conns: { title: "连接监控", sub: "每 2 秒自动刷新，区分代理出口与直连连接", placeholder: "过滤进程或目标地址 (⌘F)", search: true },
@@ -1686,11 +1770,20 @@
     let leafNodes = [];
     let activeRegion = "all";
     let testingSet = new Set();
-    let batchTesting = false;
+    let probeJob = null;
+    const manualTests = new Map();
+    let selectionRequest = 0, proxyRequest = 0;
     let installedApps = [];
     let savedApps = new Set();
+    let routes = {}, savedRoutes = {}, routeProfile = null, routeTargets = [];
+    let routingAvailable = false;
+    let editingPath = null, selection = {active: {}, samples: {}};
+    let showRecent = false, decisions = [];
     let selectedApps = new Set();
     let sysproxyState = { enabled: false };
+    let changingSystemProxy = false;
+    let savingApps = false;
+    let appsRevision = 0;
     let profilesData = { activeProfileId: null, profiles: [] };
     let latestConns = [];
     let customRules = [];
@@ -1752,8 +1845,22 @@
       return name;
     }
 
+    function recentTest(name) {
+      const result = manualTests.get(name);
+      if (result && Date.now() - result.time < 30 * 60 * 1000) return result;
+      manualTests.delete(name);
+      return null;
+    }
+
+    function needsRetry(name) {
+      return (recentTest(name)?.count ?? 3) < 3;
+    }
+
     function getLastDelay(name) {
+      const manual = recentTest(name);
+      if (manual) return manual.median;
       const item = proxiesMap[name];
+      if (selection.samples?.[name]) return selection.samples[name].latest;
       if (!item || !Array.isArray(item.history) || item.history.length === 0) return null;
       return item.history[item.history.length - 1].delay;
     }
@@ -1807,7 +1914,9 @@
         else currentSettings.routingMode = mode;
         renderRoutingMode();
         const meta = MODE_META[mode] || MODE_META.whitelist;
-        showToast(`已切换为「${meta.label}」：${meta.desc}`);
+        renderSysProxy();
+        showToast("已选择「" + meta.label + "」· " + (sysproxyState.enabled ? meta.desc : "总开关仍关闭"));
+        loadProxies();
         loadConnections();
       } catch (err) {
         showToast("切换模式失败: " + err.message);
@@ -1834,6 +1943,7 @@
       }
       if (tab === "apps") loadApps(true);
       if (tab === "conns") loadConnections();
+      if (tab === "nodes") { loadSelection(); loadProxies(); }
       if (tab === "profiles") loadProfiles();
       if (tab === "rules") loadRules();
       if (tab === "logs") loadLogs();
@@ -1857,50 +1967,162 @@
       const sw = document.getElementById("sysProxySwitch");
       const sub = document.getElementById("sysProxySub");
       const on = Boolean(sysproxyState && sysproxyState.enabled);
-      const port = currentSettings.mixedPort || 7897;
-      const svc = (sysproxyState && sysproxyState.service) ? sysproxyState.service : "";
+      const mode = currentSettings.routingMode || "whitelist";
+      const label = (MODE_META[mode] || MODE_META.whitelist).label;
       sw.classList.toggle("on", on);
-      sub.textContent = on
-        ? `已开启${svc ? " · " + svc : ""} · 127.0.0.1:${port}`
-        : `已关闭${svc ? " · " + svc : ""}（端口 ${port}）`;
+      sw.setAttribute("aria-checked", String(on));
+      sw.disabled = changingSystemProxy;
+      sub.textContent = changingSystemProxy ? "正在切换…" : on
+        ? "已开启 · " + (sysproxyState.service || "本机") : "已关闭 · 全部直连";
+      sub.title = "127.0.0.1 · " + currentSettings.mixedPort + " / " + currentSettings.cliPort;
+      document.getElementById("enabledAppsHeading").textContent = !on
+        ? "已勾选 · 总开关关闭" : mode === "whitelist" ? "已勾选 · 允许使用代理节点" : "已勾选 · 当前为" + label;
+      document.getElementById("otherAppsHeading").textContent = !on || ["whitelist", "direct"].includes(mode)
+        ? "未勾选 · 直连" : "未勾选 · 按" + label + "处理";
+      if (activeTab === "apps") {
+        document.getElementById("viewSubtitle").textContent = !on
+          ? "总开关已关闭，仍可编辑并保存白名单"
+          : mode === "smart" ? "已勾选应用走指定出口，其余按规则分流"
+          : mode === "whitelist" ? "勾选应用并选择出口，保存后两个端口同时生效"
+          : "当前为" + label + "，选择左上角「白名单」可按应用控制代理";
+      }
+      renderExit();
+      renderLanHint();
+    }
+
+    function renderExit() {
+      const main = proxiesMap[GROUP_MAIN];
+      const direct = !sysproxyState.enabled || currentSettings.routingMode === "direct";
+      const dot = document.getElementById("statusDot");
+      dot.classList.toggle("idle", direct);
+      dot.classList.toggle("offline", !direct && !main);
+      document.getElementById("sidebarExit").textContent = direct
+        ? "直连" : main ? resolveChain(main.now || "未知") : "内核连接中…";
+      document.getElementById("sidebarTraffic").classList.toggle("hidden", direct);
     }
 
     async function toggleSysProxy() {
-      const target = !(sysproxyState && sysproxyState.enabled);
+      if (changingSystemProxy) return;
+      const target = !sysproxyState.enabled;
+      changingSystemProxy = true;
+      ++appsRevision;
+      renderSysProxy();
       try {
         const res = await rawApi("/api/sysproxy", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ enabled: target }),
         });
-        sysproxyState = res.sysproxy || { enabled: target };
-        renderSysProxy();
-        showToast(sysproxyState.enabled ? "已开启系统代理" : "已关闭系统代理");
+        sysproxyState = res.sysproxy;
+        showToast(sysproxyState.enabled ? "系统代理已开启" : "已关闭系统代理，原有代理连接已断开");
       } catch (err) {
-        showToast("切换系统代理失败: " + err.message);
+        showToast("切换失败 · " + err.message);
+      } finally {
+        changingSystemProxy = false;
+        renderSysProxy();
+        await Promise.all([loadApps(true), loadConnections(), loadProxies()]);
       }
     }
 
     // App Whitelist
+    const routeReasons = {bundle:"应用路径", helper:"专用工具", parent:"上级应用", unknown:"未识别",
+      unlisted:"未勾选", global:"全局代理", direct:"全局直连", smart:"智能分流"};
+    function routeButton(app) {
+      if (!routingAvailable) return '<span class="route-note">退出并重新打开后可选择出口</span>';
+      const selected = routes[app.path] || "";
+      const missing = selected && !routeTargets.includes(selected);
+      const text = missing ? "节点失效 · 重新选择" : selected || "跟随默认";
+      const detail = missing ? "已暂停 · " + selected : "已选出口 · " + (selected || "跟随默认");
+      const cls = missing ? "missing" : selected ? "assigned" : "";
+      return `<button type="button" class="route-pick ${cls}" data-path="${escapeHtml(app.path)}"
+        onclick="event.stopPropagation(); openRoutePicker(this.dataset.path)" title="${escapeHtml(detail)}"
+        aria-label="${escapeHtml(app.name)} 的出口 · ${escapeHtml(text)}">
+        <span>${escapeHtml(text)}</span>
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>`;
+    }
+    function openRoutePicker(path) {
+      if (savingApps || !selectedApps.has(path)) return;
+      editingPath = path;
+      const name = installedApps.find(a => a.path === path)?.name || "应用";
+      document.getElementById("routeTitle").textContent = name + " · 选择出口";
+      document.getElementById("routeSheet").classList.remove("hidden");
+      const field = document.getElementById("routeSearch");
+      field.value = "";
+      renderRouteOptions();
+      field.focus();
+    }
+    function closeRoutePicker() {
+      document.getElementById("routeSheet").classList.add("hidden");
+      editingPath = null;
+    }
+    function renderRouteOptions() {
+      const query = document.getElementById("routeSearch").value.trim().toLowerCase();
+      const box = document.getElementById("routeOptions");
+      box.replaceChildren();
+      const pinned = routes[editingPath] || "";
+      const nodes = routeTargets.filter(n => !strategyGroups.includes(n));
+      const sections = [["默认出口", [""]], ["自动策略", strategyGroups.filter(n => routeTargets.includes(n))],
+        ["收藏", nodes.filter(n => favoritesSet.has(n))], ["节点", nodes.filter(n => !favoritesSet.has(n))]];
+      for (const [group, names] of sections) {
+        const found = names.filter(n => (n || "跟随默认").toLowerCase().includes(query));
+        if (!found.length) continue;
+        const heading = document.createElement("div");
+        heading.className = "route-block";
+        heading.textContent = group;
+        box.append(heading);
+        for (const name of found) {
+          const btn = document.createElement("button");
+          btn.className = "route-choice";
+          btn.setAttribute("aria-pressed", String(name === pinned));
+          const stats = selection.samples?.[name];
+          const hint = !name ? "随主节点切换" : strategyGroups.includes(name) ? "自动选择"
+            : stats?.latest ? stats.median + " ms" : stats ? "上次未连通" : "固定节点";
+          btn.innerHTML = `<span class="mark">${name === pinned ? "✓" : ""}</span><span>${escapeHtml(name || "跟随默认")}</span><small>${escapeHtml(hint)}</small>`;
+          btn.onclick = () => {
+            if (name) routes[editingPath] = name;
+            else delete routes[editingPath];
+            closeRoutePicker();
+            updateSaveButtonState();
+            renderApps();
+          };
+          box.append(btn);
+        }
+      }
+      box.scrollTop = 0;
+      if (!box.childElementCount) box.innerHTML = '<div class="empty-state">没有匹配的出口</div>';
+    }
+
     function isWhitelistDirty() {
       if (savedApps.size !== selectedApps.size) return true;
-      for (const a of selectedApps) if (!savedApps.has(a)) return true;
+      for (const a of selectedApps) if (!savedApps.has(a) || (savedRoutes[a] || "") !== (routes[a] || "")) return true;
       return false;
     }
 
     function updateSaveButtonState() {
       const btn = document.getElementById("saveAppsBtn");
       const dirty = isWhitelistDirty();
-      btn.disabled = !dirty;
+      btn.disabled = !dirty || savingApps;
       btn.classList.toggle("primary", dirty);
-      btn.textContent = dirty ? "保存更改 (⌘S)" : "已生效";
+      btn.textContent = savingApps ? "正在保存…" : dirty ? "保存更改 (⌘S)" : "已保存";
       document.getElementById("navAppCount").textContent = selectedApps.size;
     }
 
     async function loadApps(preserveDraft = false, showFeedback = false) {
       try {
-        const hadDirtyDraft = preserveDraft && isWhitelistDirty();
+        if (savingApps || changingSystemProxy) return;
+        const revision = ++appsRevision;
         const data = await rawApi("/api/apps");
+        if (revision !== appsRevision) return;
+        const sameProfile = routeProfile === data.profileId;
+        const hadDirtyDraft = sameProfile && preserveDraft && isWhitelistDirty();
+        const optionsChanged = JSON.stringify(routeTargets) !== JSON.stringify(data.targets || []);
+        if (editingPath && (!sameProfile || optionsChanged)) closeRoutePicker();
+        routeProfile = data.profileId;
+        routingAvailable = Array.isArray(data.targets);
+        routeTargets = data.targets || [];
+        savedRoutes = data.routes || {};
+        if (!hadDirtyDraft) routes = {...savedRoutes};
         installedApps = data.apps || [];
         const installedSet = new Set(installedApps.map(a => a.path));
         savedApps = new Set(data.selected || []);
@@ -1928,6 +2150,7 @@
     }
 
     function toggleApp(path) {
+      if (savingApps) return;
       if (selectedApps.has(path)) selectedApps.delete(path);
       else selectedApps.add(path);
       updateSaveButtonState();
@@ -1949,6 +2172,7 @@
             </div>
           </div>
           <div class="app-row-right">
+            ${checked ? routeButton(a) : ""}
             ${a.vpnWarning ? '<span class="pill-tag mid">VPN/代理·建议直连</span>' : ''}
             <button class="mac-switch ${checked ? "on" : ""}" onclick="event.stopPropagation(); toggleApp(${safePath})" aria-label="${escapeHtml(a.name)}"></button>
           </div>
@@ -1970,11 +2194,13 @@
       document.getElementById("appsEnabledList").innerHTML = enabledList.map(a => renderAppRow(a, true)).join("");
       document.getElementById("appsDirectList").innerHTML = directList.length
         ? directList.map(a => renderAppRow(a, false)).join("")
-        : `<div class="empty-state">没有匹配的直连应用</div>`;
+        : `<div class="empty-state">没有匹配的未勾选应用</div>`;
     }
 
     async function saveApps() {
-      if (!isWhitelistDirty()) return;
+      if (savingApps || !isWhitelistDirty()) return;
+      savingApps = true;
+      ++appsRevision;
       const btn = document.getElementById("saveAppsBtn");
       btn.disabled = true;
       btn.textContent = "应用中...";
@@ -1982,16 +2208,24 @@
         const res = await rawApi("/api/apps", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ apps: [...selectedApps], closeConnections: true }),
+          body: JSON.stringify({ apps: [...selectedApps], routes, profileId: routeProfile }),
         });
         savedApps = new Set(res.apps || [...selectedApps]);
+        savedRoutes = res.routes || {};
+        routes = {...savedRoutes};
         selectedApps = new Set(savedApps);
-        updateSaveButtonState();
+        if (res.sysproxy) sysproxyState = res.sysproxy;
+        renderSysProxy();
         renderApps();
-        showToast(`白名单已生效：${res.count} 个应用走当前节点`);
+        const status = !sysproxyState.enabled ? "总开关关闭，当前直连"
+          : ["smart","whitelist"].includes(currentSettings.routingMode) ? "已按名单分流" : "切换到白名单模式后按应用分流";
+        showToast("已保存 " + res.count + " 个应用 · " + status);
+        loadConnections();
       } catch (err) {
+        showToast("保存失败 · " + err.message);
+      } finally {
+        savingApps = false;
         updateSaveButtonState();
-        showToast("保存失败: " + err.message);
       }
     }
 
@@ -2012,10 +2246,11 @@
     }
 
     async function loadProxies() {
+      const seq = ++proxyRequest;
       try {
         const data = await mihomoApi("/proxies");
+        if (seq !== proxyRequest) return;
         proxiesMap = data.proxies || {};
-        document.getElementById("statusDot").classList.remove("offline");
 
         const main = proxiesMap[GROUP_MAIN] || {};
         const options = main.all || [];
@@ -2030,49 +2265,85 @@
 
         const current = main.now || "未知";
         const resolved = resolveChain(current);
-        document.getElementById("sidebarExit").textContent = resolved;
+        renderExit();
         document.getElementById("currentStrategyLabel").textContent = (resolved === current) ? current : `${current} → ${resolved}`;
         document.getElementById("navNodeCount").textContent = leafNodes.length;
 
         renderStrategyGrid(current);
+        updateRegionFilters();
         renderRegionPills();
         renderNodes();
       } catch (err) {
+        if (seq !== proxyRequest) return;
         document.getElementById("statusDot").classList.add("offline");
         document.getElementById("sidebarExit").textContent = "内核连接中...";
       }
+    }
+
+    async function loadSelection() {
+      try {
+        const seq = ++selectionRequest;
+        const next = await rawApi("/api/selection");
+        if (seq !== selectionRequest) return;
+        const changed = selection.revision && selection.revision !== next.revision;
+        if (changed) {
+          probeJob?.controller.abort();
+          manualTests.clear();
+        }
+        selection = next;
+        for (const [name, info] of Object.entries(selection.active || {})) {
+          if (proxiesMap[name] && info.current) proxiesMap[name].now = info.current;
+        }
+        renderExit();
+        const current = proxiesMap[GROUP_MAIN]?.now;
+        if (current) {
+          const actual = resolveChain(current);
+          document.getElementById("currentStrategyLabel").textContent = current === actual ? current : current + " → " + actual;
+          renderStrategyGrid(current);
+        }
+        const count = Object.keys(selection.active || {}).length;
+        document.getElementById("selectionNote").textContent = selection.error || (count
+          ? "正在使用 " + count + " 个自动策略 · 结合最近 5 次测速的中位数、波动和失败次数选路"
+          : "选择自动策略后开始分批探测。固定节点不参与自动切换。");
+        if (changed) await loadProxies();
+        else if (activeTab === "nodes" && !probeJob) renderNodes();
+      } catch {}
     }
 
     function renderStrategyGrid(current) {
       document.getElementById("strategyGrid").innerHTML = strategyGroups.map(name => {
         const item = proxiesMap[name] || {};
         const active = name === current;
-        const safeName = JSON.stringify(name).replace(/"/g, '&quot;');
+        const info = selection.active?.[name];
+        const progress = info?.probing ? "探测中" : info ? `已测 ${info.tested}/${info.total}` : "";
+        const safeName = escapeHtml(JSON.stringify(name));
         return `
           <div class="strategy-card ${active ? "active" : ""}" onclick="selectGroupOption(${safeName})">
             <div class="strategy-name">
               <span>${escapeHtml(name)}</span>
-              ${active ? '<span class="pill-tag accent">使用中</span>' : ''}
+              ${active ? '<span class="pill-tag accent">已选择</span>' : ''}
             </div>
-            <div class="strategy-now">→ ${escapeHtml(item.now || "待测")}</div>
+            <div class="strategy-now">${info ? "→ " + escapeHtml(info.current || item.now || "待测") : "候选 " + (item.all || []).length + " 个节点"}</div>
+            ${progress ? `<div class="route-note">${progress}</div>` : ""}
           </div>
         `;
       }).join("");
     }
 
     function renderRegionPills() {
-      document.getElementById("regionPills").innerHTML = REGIONS.map(r => {
+      document.getElementById("regionPills").innerHTML = regionFilters.map(r => {
         const count = leafNodes.filter(r.match).length;
         if (r.id !== "all" && r.id !== "fav" && count === 0) return "";
         if (r.id === "fav" && count === 0 && activeRegion !== "fav") return "";
-        return `<button class="seg-btn ${activeRegion === r.id ? "active" : ""}" onclick="setRegion('${r.id}')">${r.label} ${count}</button>`;
+        return `<button class="seg-btn ${activeRegion === r.id ? "active" : ""}" data-region="${escapeHtml(r.id)}" onclick="setRegion(this.dataset.region)">${escapeHtml(r.label)} ${count}</button>`;
       }).join("");
     }
 
     function setRegion(id) { activeRegion = id; renderRegionPills(); renderNodes(); }
 
     function getVisibleNodes() {
-      const region = REGIONS.find(r => r.id === activeRegion) || REGIONS[0];
+      const region = regionFilters.find(r => r.id === activeRegion) || regionFilters[0];
+      if (!region) return [];
       const q = (searchTerms.nodes || "").trim().toLowerCase();
       let list = leafNodes.filter(n => region.match(n) && (!q || n.toLowerCase().includes(q)));
       if (document.getElementById("sortByDelay").checked) {
@@ -2090,6 +2361,10 @@
       const current = (proxiesMap[GROUP_MAIN] || {}).now || "";
       const list = getVisibleNodes();
       const grid = document.getElementById("nodeGrid");
+      const retry = document.getElementById("retryProbes");
+      const failed = list.filter(needsRetry).length;
+      retry.classList.toggle("hidden", !failed || !!probeJob);
+      retry.textContent = "重测异常 (" + failed + ")";
       if (!list.length) {
         grid.innerHTML = `<div class="inset-group" style="grid-column:1/-1;"><div class="empty-state">没有匹配的节点</div></div>`;
         return;
@@ -2098,8 +2373,16 @@
         const item = proxiesMap[name] || {};
         const active = name === current;
         const starred = favoritesSet.has(name);
+        const stats = selection.samples?.[name];
+        const manual = recentTest(name);
         const delay = getLastDelay(name);
-        const safeName = JSON.stringify(name).replace(/"/g, '&quot;');
+        const spread = manual && manual.range !== null ? "波动 " + manual.range + " ms"
+          : manual?.timeouts ? "超时 " + manual.timeouts + " 次" : "样本不足";
+        const detail = manual ? `<div class="probe-detail" title="上次手动测速 · 超时 ${manual.timeouts} 次 · 其他失败 ${3 - manual.count - manual.timeouts} 次">
+          <span class="${manual.count < 3 ? "partial" : ""}">${manual.at} · 成功 ${manual.count}/3</span>
+          <span>${spread}</span>
+        </div>` : "";
+        const safeName = escapeHtml(JSON.stringify(name));
         return `
           <div class="node-card ${active ? "active" : ""}" onclick="selectGroupOption(${safeName})">
             <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:6px;">
@@ -2109,10 +2392,11 @@
             <div class="node-foot">
               <span>${escapeHtml((item.type || "ss").toUpperCase())}${active ? ' · <strong style="color:var(--accent)">当前</strong>' : ''}</span>
               <span style="display:flex;align-items:center;gap:6px;">
-                ${delayPill(delay, testingSet.has(name), proxiesMap[name]?.history?.at(-1)?.timedOut)}
-                <button class="tiny-btn" onclick="event.stopPropagation(); testSingleNode(${safeName})">测速</button>
+                <span title="${stats ? `优选评分参考 · 近 ${stats.samples} 次 · 中位 ${stats.median} ms · 中位绝对偏差 ${stats.jitter} ms · 失败 ${stats.failures} 次` : "最近一次测速"}">${delayPill(delay, testingSet.has(name), manual ? manual.timeouts === 3 : proxiesMap[name]?.history?.at(-1)?.timedOut)}</span>
+                <button class="tiny-btn" ${probeJob ? "disabled" : ""} onclick="event.stopPropagation(); testSingleNode(${safeName})">测速</button>
               </span>
             </div>
+            ${detail}
           </div>
         `;
       }).join("");
@@ -2125,54 +2409,99 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name: target }),
         });
-        await mihomoApi("/connections", { method: "DELETE" }).catch(() => {});
         showToast(`已切换为：${target}`);
-        await refreshAll();
+        await Promise.all([loadProxies(), loadConnections(), loadSelection()]);
       } catch (err) {
         showToast("切换失败: " + err.message);
       }
     }
 
-    async function testDelay(name) {
-      testingSet.add(name);
-      try {
-        const testUrl = currentSettings.testUrl || "https://cp.cloudflare.com/generate_204";
-        const timeout = currentSettings.testTimeout || 3000;
-        const url = `${MIHOMO_PREFIX}/proxies/${encodeURIComponent(name)}/delay?timeout=${encodeURIComponent(timeout)}&url=${encodeURIComponent(testUrl)}`;
-        const res = await fetch(url);
-        proxiesMap[name] = proxiesMap[name] || {};
-        if (!res.ok) proxiesMap[name].history = [{ delay: 0, timedOut: res.status === 504 }];
-        else { const data = await res.json(); proxiesMap[name].history = [{ delay: data.delay || 0 }]; }
-      } catch {
-        proxiesMap[name] = proxiesMap[name] || {};
-        proxiesMap[name].history = [{ delay: 0 }];
-      } finally { testingSet.delete(name); }
-    }
-
-    async function testSingleNode(name) { testingSet.add(name); renderNodes(); await testDelay(name); renderNodes(); }
-
-    async function testVisibleNodes() {
-      if (batchTesting) return;
-      const list = getVisibleNodes();
-      if (!list.length) return;
-      batchTesting = true;
-      const btn = document.getElementById("testVisibleBtn");
-      let done = 0, cursor = 0;
-      btn.disabled = true; btn.textContent = `测速 0/${list.length}`;
-      async function worker() {
-        while (cursor < list.length) {
-          const name = list[cursor++];
-          testingSet.add(name);
-          await testDelay(name);
-          done++;
-          btn.textContent = `测速 ${done}/${list.length}`;
-          if (done % 4 === 0 || done === list.length) renderNodes();
+    // The batch, single-node and retry actions share one cancellation scope.
+    // Only publish a complete set. Stopping midway leaves prior results intact.
+    async function measureNode(name, job) {
+      const good = [];
+      let timeouts = 0;
+      const signal = job.controller.signal;
+      const path = MIHOMO_PREFIX + "/proxies/" + encodeURIComponent(name) + "/delay?" + job.query;
+      for (let i = 0; i < 3; i++) {
+        if (signal.aborted) return;
+        const res = await fetch(path, {
+          cache: "no-store", signal,
+          headers: { "X-SplitProxy-Revision": job.revision },
+        });
+        if (res.status === 409) throw new Error("测速配置已变化");
+        if (res.status === 404) throw new Error("节点列表已变化");
+        if (res.status === 502) throw new Error("无法连接本地内核");
+        if (res.status === 504) timeouts++;
+        if (res.ok) {
+          const delay = Number((await res.json()).delay);
+          if (Number.isFinite(delay) && delay > 0) good.push(delay);
         }
       }
-      await Promise.all(Array.from({ length: Math.min(8, list.length) }, worker));
-      batchTesting = false; btn.disabled = false; btn.textContent = "测速";
-      renderNodes();
-      showToast(`已完成 ${list.length} 个节点测速`);
+      if (signal.aborted || selection.revision !== job.revision) return;
+      good.sort((a, b) => a - b);
+      const median = good.length === 2 ? Math.round((good[0] + good[1]) / 2)
+        : good[Math.floor(good.length / 2)] || 0;
+      manualTests.set(name, {
+        median, count: good.length, timeouts, time: Date.now(),
+        at: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        range: good.length > 1 ? good[good.length - 1] - good[0] : null,
+      });
+      job.done++;
+    }
+
+    function testSingleNode(name) { return runNodeTests([name]); }
+
+    function testVisibleNodes(retry = false) {
+      if (probeJob) { probeJob.controller.abort(); return; }
+      const nodes = getVisibleNodes();
+      return runNodeTests(retry ? nodes.filter(needsRetry) : nodes);
+    }
+
+    async function runNodeTests(names) {
+      if (!names.length || probeJob) return;
+      if (!selection.revision) {
+        showToast("测速服务尚未就绪，请稍后重试");
+        return;
+      }
+      const job = probeJob = {
+        controller: new AbortController(), revision: selection.revision, done: 0,
+        query: new URLSearchParams({ timeout: currentSettings.testTimeout || 3000, url: currentSettings.testUrl || "https://cp.cloudflare.com/generate_204" }),
+      };
+      const button = document.getElementById("testVisibleBtn");
+      const progress = () => { button.textContent = "停止 " + job.done + "/" + names.length; };
+      let cursor = 0, error = "";
+      async function worker() {
+        while (cursor < names.length && !job.controller.signal.aborted) {
+          const name = names[cursor++];
+          testingSet.add(name);
+          try { await measureNode(name, job); }
+          catch (err) {
+            if (!job.controller.signal.aborted) {
+              error = err.message || "测速服务不可用";
+              job.controller.abort();
+            }
+          } finally {
+            testingSet.delete(name);
+            progress();
+            if (job.done % 3 === 0) renderNodes();
+          }
+        }
+      }
+      progress();
+      try {
+        const workers = Array.from({ length: Math.min(4, names.length) }, worker);
+        renderNodes();
+        await Promise.all(workers);
+      } finally {
+        probeJob = null;
+        button.textContent = "测速";
+        renderNodes();
+      }
+      const stopped = job.controller.signal.aborted;
+      showToast(error || ((stopped ? "已停止，保留 " : "已完成 ") + job.done + " 个节点的测速结果"));
+      await loadSelection();
+      if (error) await loadProxies();
     }
 
     // Custom Rules
@@ -2612,7 +2941,7 @@
         const data = await rawApi(url);
         logEntries = data.entries || [];
         document.getElementById("navLogCount").textContent = logEntries.length;
-        document.getElementById("logsMetaLabel").textContent = `日志级别: ${data.logLevel || "info"} · 共 ${data.totalLines || 0} 条 (${fmtBytes(data.fileSize || 0)})`;
+        document.getElementById("logsMetaLabel").textContent = `${data.logLevel || "info"} · 最近匹配 ${data.totalLines || 0} 条 · 日志占用 ${fmtBytes(data.fileSize || 0)} / 16 MB`;
         if (activeTab === "logs") renderLogs();
       } catch {}
     }
@@ -2638,12 +2967,46 @@
         logEntries = [];
         renderLogs();
         document.getElementById("navLogCount").textContent = "0";
-        showToast("已清空运行日志");
+        await loadLogs();
+        showToast("已清空当前和上一份内核运行日志");
       } catch (err) { showToast("清空失败: " + err.message); }
     }
 
     // Live Connections
+    async function showRouteLog(visible) {
+      showRecent = visible;
+      document.getElementById("liveBtn").classList.toggle("active", !visible);
+      document.getElementById("routeLogBtn").classList.toggle("active", visible);
+      document.getElementById("routeLogHint").classList.toggle("hidden", !visible);
+      document.getElementById("routeLog").classList.toggle("hidden", !visible);
+      document.getElementById("liveTable").classList.toggle("hidden", visible);
+      document.querySelector("#actions-conns button").disabled = visible;
+      await loadConnections();
+    }
+
+    function renderRouteLog() {
+      const body = document.getElementById("routeLogBody");
+      const q = (searchTerms.conns || "").trim().toLowerCase();
+      body.innerHTML = decisions.filter(e => [e.app, e.process, e.target, routeReasons[e.reason]]
+        .some(value => (value || "").toLowerCase().includes(q))).map(e => {
+        const time = new Date(e.time * 1000).toLocaleTimeString("zh-CN", {hour12:false});
+        const app = [e.app, e.process].filter((x, i, a) => x && a.indexOf(x) === i).join(" / ");
+        const tag = e.reason === "unknown" ? "mid" : e.target ? "accent" : "muted";
+        const mode = e.reason === "smart" ? "智能分流" : e.reason === "global" ? "全局代理" : "直连";
+        return `<tr><td>${time}</td><td>${escapeHtml(app || "未知进程")}</td>
+          <td>${Number(e.port)}</td><td><span class="pill-tag ${tag}">${escapeHtml(routeReasons[e.reason] || "-")}</span></td>
+          <td>${escapeHtml(e.target || mode)}</td></tr>`;
+      }).join("") || '<tr><td colspan="5"><div class="empty-state">暂无匹配的分流记录</div></td></tr>';
+    }
+
     async function loadConnections() {
+      if (activeTab === "conns" && showRecent) {
+        try {
+          decisions = (await rawApi("/api/routes/recent")).entries || [];
+          renderRouteLog();
+        } catch { decisions = []; renderRouteLog(); }
+        return;
+      }
       try {
         const data = await mihomoApi("/connections");
         latestConns = data.connections || [];
@@ -2654,13 +3017,14 @@
     }
 
     function renderConnections() {
+      if (showRecent) { renderRouteLog(); return; }
       const q = (searchTerms.conns || "").trim().toLowerCase();
       const filtered = latestConns.filter(c => {
         if (!q) return true;
         const m = c.metadata || {};
         const proc = (m.process || m.processPath || "").toLowerCase();
         const host = (m.host || m.destinationIP || "").toLowerCase();
-        return proc.includes(q) || host.includes(q);
+        return proc.includes(q) || host.includes(q) || (m.app || "").toLowerCase().includes(q);
       });
       const tbody = document.getElementById("connBody");
       if (!filtered.length) {
@@ -2679,7 +3043,7 @@
         const tagLabel = isReject ? "拦截" : (isProxy ? "代理" : "直连");
         return `
           <tr>
-            <td><strong>${escapeHtml(proc)}</strong></td>
+            <td><strong>${escapeHtml(m.app || proc)}</strong><div class="route-note">${escapeHtml([m.app && proc !== m.app ? proc : "", routeReasons[m.routeReason]].filter(Boolean).join(" · "))}</div></td>
             <td>${escapeHtml(host)}:${escapeHtml(port)}</td>
             <td><span class="pill-tag ${tagCls}">${tagLabel} · ${escapeHtml(c.rule || "-")}</span></td>
             <td>${escapeHtml(chain)}</td>
@@ -2731,7 +3095,7 @@
       document.getElementById("setMixedPort").value = mp;
       document.getElementById("setCliPort").value = cp;
       document.getElementById("setAllowLanSwitch").classList.toggle("on", allowLanDraft);
-      document.getElementById("lanIpHint").textContent = allowLanDraft && lanIps.length ? `局域网地址：${lanIps.map(ip => `${ip}:${mp}`).join(" · ")}` : "仅本机 127.0.0.1";
+      renderLanHint();
       document.getElementById("setLogLevel").value = currentSettings.logLevel || "info";
       document.getElementById("setTestUrl").value = currentSettings.testUrl || "https://cp.cloudflare.com/generate_204";
       document.getElementById("setTestTimeout").value = currentSettings.testTimeout || 3000;
@@ -2743,8 +3107,14 @@
     function toggleAllowLanUi() {
       allowLanDraft = !allowLanDraft;
       document.getElementById("setAllowLanSwitch").classList.toggle("on", allowLanDraft);
+      renderLanHint();
+    }
+
+    function renderLanHint() {
       const mp = Number(document.getElementById("setMixedPort").value || currentSettings.mixedPort || 7897);
-      document.getElementById("lanIpHint").textContent = allowLanDraft && lanIps.length ? `局域网地址：${lanIps.map(ip => `${ip}:${mp}`).join(" · ")}` : "仅本机 127.0.0.1";
+      const shared = sysproxyState.enabled && ["global", "smart"].includes(currentSettings.routingMode);
+      document.getElementById("lanIpHint").textContent = shared && allowLanDraft && lanIps.length
+        ? "局域网地址 · " + lanIps.map(ip => ip + ":" + mp).join(" · ") : "仅本机 127.0.0.1";
     }
 
     async function saveSettings() {
@@ -2770,6 +3140,7 @@
         if (res.sysproxy) sysproxyState = res.sysproxy;
         renderSysProxy();
         renderSettings();
+        await loadSelection();
         showToast("设置已保存并热重载生效");
       } catch (err) {
         showToast("保存设置失败: " + err.message);
@@ -2804,6 +3175,11 @@
 
     // Keyboard Shortcuts (⌘1-6, ⌘,, ⌘/, ⌘F, ⌘S, ⌘I, Esc)
     document.addEventListener("keydown", e => {
+      if (editingPath) {
+        if (e.key === "Escape") closeRoutePicker();
+        if (e.key === "Enter" && e.target.id === "routeSearch") document.querySelector("#routeOptions .route-choice")?.click();
+        return;
+      }
       if (!document.getElementById("hostSheetBackdrop").classList.contains("hidden")) {
         if (e.key === "Escape") closeHostSheet();
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); saveHostSheet(); }
@@ -2835,7 +3211,8 @@
 
     async function refreshAll() {
       await loadSettings();
-      await Promise.all([loadProxies(), loadApps(), loadProfiles(), loadRules(), loadConnections()]);
+      await Promise.all([loadProxies(), loadApps(true), loadProfiles(), loadRules(), loadConnections()]);
+      await loadSelection();
     }
 
     window.onNativeFocus = () => {
@@ -2851,7 +3228,11 @@
     setInterval(() => {
       appsPollTick++;
       loadConnections();
-      if (activeTab === "apps" && appsPollTick % 2 === 0) loadApps(true);
+      if (!document.hidden && appsPollTick % 3 === 0) {
+        loadSelection();
+        if (activeTab === "nodes" && !probeJob && Object.keys(selection.active || {}).length) loadProxies();
+      }
+      if (!document.hidden && activeTab === "apps" && appsPollTick % 2 === 0) loadApps(true);
       if (activeTab === "logs" && !logsPaused) loadLogs();
     }, 2000);
   </script>

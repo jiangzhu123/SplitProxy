@@ -1,6 +1,7 @@
 import Cocoa
 import WebKit
 import ServiceManagement
+import SystemConfiguration
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
@@ -17,10 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var currentMixedPort: Int = 7897
     private var currentCliPort: Int = 7898
 
-    private var backendProc: Process?
-    private var mihomoProc: Process?
-    private var routerProc: Process?
+    private var services: ManagedServices?
     private var shuttingDown = false
+    private var proxyStore: SCDynamicStore?
+    private var reconcileWork: DispatchWorkItem?
 
     private let panelPort: UInt16 = 9098
     private let mihomoPort: UInt16 = 9097
@@ -73,12 +74,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
 
-        if UserDefaults.standard.object(forKey: "autoEnableSysproxy") == nil {
-            UserDefaults.standard.set(true, forKey: "autoEnableSysproxy")
+        // The menu and the web panel use the same backend preference. Read
+        // the old menu preference only once when upgrading from 1.2.3.
+        let saved = getJSON(path: "/api/settings")?["settings"] as? [String: Any]
+        let restore = saved?["systemProxyEnabled"] as? Bool
+            ?? UserDefaults.standard.bool(forKey: "autoEnableSysproxy")
+        if restore && !postJSON(path: "/api/sysproxy", body: ["enabled": true]) {
+            showFatalAlert(title: "未能恢复系统代理", message: "请检查代理端口和当前网络，在主窗口中重新开启。")
         }
-        if UserDefaults.standard.bool(forKey: "autoEnableSysproxy") {
-            _ = postJSON(path: "/api/sysproxy", body: ["enabled": true])
-        }
+        observeSystemProxy()
 
         webView.load(URLRequest(url: panelURL))
         showMainWindow()
@@ -115,10 +119,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationWillTerminate(_ notification: Notification) {
         shuttingDown = true
+        reconcileWork?.cancel()
+        if let store = proxyStore { SCDynamicStoreSetDispatchQueue(store, nil) }
+        guard let services = services else { return }
+        services.stop()
         disableSysproxyIfOwned()
-        terminateProcess(routerProc)
-        terminateProcess(mihomoProc)
-        terminateProcess(backendProc)
         try? FileManager.default.removeItem(at: dataDir.appendingPathComponent("router.sock"))
     }
 
@@ -204,7 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenu.addItem(.separator())
 
         statusMenu.addItem(withTitle: "打开 SplitProxy", action: #selector(showMainWindowAction), keyEquivalent: "")
-        sysProxyMenuItem = NSMenuItem(title: "系统代理 (127.0.0.1:7897)", action: #selector(toggleSysProxyAction), keyEquivalent: "")
+        sysProxyMenuItem = NSMenuItem(title: "系统代理总开关 (127.0.0.1:7897)", action: #selector(toggleSysProxyAction), keyEquivalent: "")
         statusMenu.addItem(sysProxyMenuItem)
         statusMenu.addItem(withTitle: "切换至故障转移", action: #selector(switchToFailoverAction), keyEquivalent: "")
         statusMenu.addItem(withTitle: "复制终端代理命令", action: #selector(copyCliProxyAction), keyEquivalent: "")
@@ -292,10 +297,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             launchAtLoginMenuItem.isEnabled = false
         }
 
-        if let settingsResp = getJSON(path: "/api/settings")?["settings"] as? [String: Any] {
+        let snapshot = getJSON(path: "/api/settings")
+        var directMode = false
+        if let settingsResp = snapshot?["settings"] as? [String: Any] {
             if let mp = settingsResp["mixedPort"] as? Int { currentMixedPort = mp }
             if let cp = settingsResp["cliPort"] as? Int { currentCliPort = cp }
             let mode = (settingsResp["routingMode"] as? String) ?? "whitelist"
+            directMode = (mode == "direct")
             let labels = ["whitelist": "应用白名单", "smart": "智能分流", "global": "全局代理", "direct": "全局直连"]
             modeMenuItem.title = "代理模式：\(labels[mode] ?? "应用白名单")"
             for (k, item) in modeSubmenuItems {
@@ -303,7 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         var sysSvc = ""
-        if let st = getJSON(path: "/api/sysproxy")?["sysproxy"] as? [String: Any] {
+        if let st = snapshot?["sysproxy"] as? [String: Any] {
             if let enabled = st["enabled"] as? Bool {
                 sysProxyMenuItem.state = enabled ? .on : .off
             }
@@ -312,10 +320,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         sysProxyMenuItem.title = sysSvc.isEmpty
-            ? "系统代理 (127.0.0.1:\(currentMixedPort))"
-            : "系统代理 · \(sysSvc) (127.0.0.1:\(currentMixedPort))"
+            ? "系统代理总开关 (127.0.0.1:\(currentMixedPort))"
+            : "系统代理总开关 · \(sysSvc) (127.0.0.1:\(currentMixedPort))"
 
-        if let proxiesResp = getJSON(path: "/api/mihomo/proxies")?["proxies"] as? [String: Any],
+        if sysProxyMenuItem.state == .off || directMode {
+            exitMenuItem.title = "当前连接 · 直连"
+        } else if let proxiesResp = getJSON(path: "/api/mihomo/proxies")?["proxies"] as? [String: Any],
            let main = proxiesResp[mainProxyGroup] as? [String: Any],
            let now = main["now"] as? String {
             var resolved = now
@@ -326,7 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 seen.insert(resolved)
                 resolved = next
             }
-            exitMenuItem.title = (resolved == now) ? "当前节点：\(now)" : "当前节点：\(resolved)（\(now)）"
+            exitMenuItem.title = (resolved == now) ? "默认出口：\(now)" : "默认出口：\(resolved)（\(now)）"
         } else {
             exitMenuItem.title = "当前节点：连接中..."
         }
@@ -368,13 +378,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         pb.setString(cmd, forType: .string)
     }
 
+    private func observeSystemProxy() {
+        var context = SCDynamicStoreContext(version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        guard let store = SCDynamicStoreCreate(nil, "SplitProxy" as CFString, { _, _, ptr in
+            guard let ptr = ptr else { return }
+            let owner = Unmanaged<AppDelegate>.fromOpaque(ptr).takeUnretainedValue()
+            owner.scheduleReconcile()
+        }, &context) else { return }
+        let keys = ["State:/Network/Global/Proxies", "State:/Network/Global/IPv4"]
+        guard SCDynamicStoreSetNotificationKeys(store, keys as CFArray, nil),
+              SCDynamicStoreSetDispatchQueue(store, .main) else { return }
+        proxyStore = store
+    }
+
+    private func scheduleReconcile() {
+        guard !shuttingDown else { return }
+        reconcileWork?.cancel()
+        let next = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.shuttingDown else { return }
+            DispatchQueue.global(qos: .utility).async {
+                _ = self.postJSON(path: "/api/sysproxy/reconcile", body: [:])
+                DispatchQueue.main.async { self.webView.evaluateJavaScript("loadApps(true)") }
+            }
+        }
+        reconcileWork = next
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: next)
+    }
+
     @objc private func toggleSysProxyAction() {
         let current = (sysProxyMenuItem.state == .on)
         let target = !current
-        UserDefaults.standard.set(target, forKey: "autoEnableSysproxy")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = self?.postJSON(path: "/api/sysproxy", body: ["enabled": target])
-            DispatchQueue.main.async { self?.webView.reload() }
+            guard let self = self else { return }
+            let ok = self.postJSON(path: "/api/sysproxy", body: ["enabled": target])
+            DispatchQueue.main.async {
+                self.webView.evaluateJavaScript("loadApps(true); loadConnections()")
+                if !ok {
+                    self.showFatalAlert(title: "系统代理切换失败", message: "请在主窗口检查端口和系统代理状态。")
+                }
+            }
         }
     }
 
@@ -412,7 +455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return false
         }
 
-        if isPortOpen(panelPort) || isPortOpen(mihomoPort) {
+        if ManagedServices.portOpen(panelPort) || ManagedServices.portOpen(mihomoPort) {
             return false
         }
 
@@ -424,7 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // 1. Initialize runtime.yaml and router.conf synchronously before starting daemons
         let initProc = Process()
         initProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        initProc.arguments = [backendScriptPath, "--init-only"]
+        initProc.arguments = ["-B", backendScriptPath, "--init-only"]
         initProc.environment = env
         do {
             try initProc.run()
@@ -434,98 +477,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return false
         }
 
-        let mixedPort = UInt16(readMixedPortFromDisk())
-        currentMixedPort = Int(mixedPort)
-        if isPortOpen(mixedPort) {
-            return false
-        }
-
-        // 2. Start backend HTTP server (127.0.0.1:9098)
-        let bp = Process()
-        bp.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        bp.arguments = [backendScriptPath]
-        bp.environment = env
-        bp.standardOutput = openLogHandle(name: "backend.log")
-        bp.standardError = openLogHandle(name: "backend.err.log")
-        do {
-            try bp.run()
-            backendProc = bp
-        } catch {
-            return false
-        }
-
-        if !waitForPort(panelPort, timeoutSeconds: 5.0) {
-            terminateProcess(backendProc)
-            return false
-        }
-
-        // 3. Start bundled mihomo core (127.0.0.1:7898 / 17897 / 17898 / 9097)
-        let runtimeCfg = dataDir.appendingPathComponent("runtime.yaml").path
-        let mp = Process()
-        mp.executableURL = URL(fileURLWithPath: mihomoBinPath)
-        mp.arguments = ["-d", dataDir.path, "-f", runtimeCfg]
-        mp.standardOutput = openLogHandle(name: "mihomo.log")
-        mp.standardError = openLogHandle(name: "mihomo.err.log")
-        do {
-            try mp.run()
-            mihomoProc = mp
-        } catch {
-            terminateProcess(backendProc)
-            return false
-        }
-
-        if !waitForPort(mihomoPort, timeoutSeconds: 5.0) {
-            terminateProcess(mihomoProc)
-            terminateProcess(backendProc)
-            return false
-        }
-
-        // 4. Start native libproc front-router (127.0.0.1:7897 -> mihomo listeners)
-        let routerCfg = dataDir.appendingPathComponent("router.conf").path
-        let routerSock = dataDir.appendingPathComponent("router.sock").path
-        let rp = Process()
-        rp.executableURL = URL(fileURLWithPath: routerBinPath)
-        rp.arguments = ["--config", routerCfg, "--sock", routerSock]
-        rp.standardOutput = openLogHandle(name: "router.log")
-        rp.standardError = openLogHandle(name: "router.err.log")
-        do {
-            try rp.run()
-            routerProc = rp
-        } catch {
-            terminateProcess(mihomoProc)
-            terminateProcess(backendProc)
-            return false
-        }
-
-        if !waitForPort(mixedPort, timeoutSeconds: 5.0) {
-            terminateProcess(routerProc)
-            terminateProcess(mihomoProc)
-            terminateProcess(backendProc)
-            return false
-        }
-
+        // Read the router's normalized values on every launch. Users can
+        // change both listener ports at runtime without restarting the app.
+        let directory = dataDir
+        let routerConfig = directory.appendingPathComponent("router.conf")
+        let routerSocket = directory.appendingPathComponent("router.sock")
+        let runtime = directory.appendingPathComponent("runtime.yaml")
+        let backend = backendScriptPath, core = mihomoBinPath, router = routerBinPath
+        let panel = panelPort, controller = mihomoPort
+        let supervisor = ManagedServices(directory: directory, plan: { role, recovering in
+            let text = (try? String(contentsOf: routerConfig, encoding: .utf8)) ?? ""
+            func port(_ key: String) -> UInt16? {
+                guard let line = text.split(separator: "\n").first(where: { $0.hasPrefix(key + "=") })
+                else { return nil }
+                return UInt16(line.dropFirst(key.count + 1))
+            }
+            switch role {
+            case .backend:
+                return .init(command: ["/usr/bin/python3", "-B", backend] + (recovering ? ["--resume"] : []),
+                             environment: env, ports: [panel])
+            case .mihomo:
+                var ports = [controller, port("default_port") ?? 17898]
+                if text.contains("\nenabled=1\n") { ports.append(port("proxy_port") ?? 17897) }
+                return .init(command: [core, "-d", directory.path, "-f", runtime.path], ports: ports)
+            case .router:
+                return .init(command: [router, "--config", routerConfig.path, "--sock", routerSocket.path],
+                             ports: [port("listen_port") ?? 7897, port("cli_port") ?? 7898])
+            }
+        }, onRecovery: { [weak self] role, success in
+            DispatchQueue.main.async {
+                guard let self = self, !self.shuttingDown else { return }
+                if success {
+                    self.scheduleReconcile()
+                    self.webView.evaluateJavaScript(
+                        "loadProxies(); loadSelection(); loadConnections(); showToast('\(role.title)已自动恢复')"
+                    )
+                } else {
+                    self.shuttingDown = true
+                    self.reconcileWork?.cancel()
+                    let cleared = self.disableSysproxyIfOwned()
+                    self.services = nil
+                    let hint = cleared ? "已检查并关闭指向 SplitProxy 的系统代理。" : "请在系统设置中检查仍指向 SplitProxy 的代理。"
+                    self.showFatalAlert(title: "\(role.title)无法稳定运行",
+                        message: "一分钟内已尝试恢复 3 次。\(hint)请检查端口和日志后重新打开 SplitProxy。")
+                    NSApp.terminate(nil)
+                }
+            }
+        })
+        guard supervisor.start() else { return false }
+        services = supervisor
+        currentMixedPort = readMixedPortFromDisk()
         return true
-    }
-
-    private func openLogHandle(name: String) -> FileHandle {
-        let logURL = dataDir.appendingPathComponent(name)
-        let fd = Darwin.open(logURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-        if fd >= 0 {
-            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        }
-        return FileHandle.nullDevice
-    }
-
-    private func terminateProcess(_ proc: Process?) {
-        guard let proc = proc, proc.isRunning else { return }
-        proc.terminate()
-        let deadline = Date().addingTimeInterval(2.0)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if proc.isRunning {
-            kill(proc.processIdentifier, SIGKILL)
-        }
     }
 
     private func readMixedPortFromDisk() -> Int {
@@ -544,9 +546,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         p.arguments = ["-listnetworkserviceorder"]
         let pipe = Pipe()
         p.standardOutput = pipe
-        try? p.run()
-        p.waitUntilExit()
+        do { try p.run() } catch { return [] }
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
         var services: [String] = []
         var pendingService: String?
         for rawLine in out.components(separatedBy: .newlines) {
@@ -575,67 +577,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return services.isEmpty ? ["Wi-Fi"] : services
     }
 
-    private func ownsSysproxy(flag: String, service: String, mixedPort: Int) -> Bool {
+    private func ownsSysproxy(flag: String, service: String, mixedPort: Int) -> Bool? {
         let check = Process()
         check.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
         check.arguments = [flag, service]
         let pipe = Pipe()
         check.standardOutput = pipe
-        try? check.run()
-        check.waitUntilExit()
+        do { try check.run() } catch { return nil }
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return out.contains("Enabled: Yes") && out.contains("Server: 127.0.0.1") && out.contains("Port: \(mixedPort)")
+        check.waitUntilExit()
+        guard check.terminationStatus == 0 else { return nil }
+        let lines = Set(out.components(separatedBy: .newlines))
+        return lines.contains("Enabled: Yes") && lines.contains("Server: 127.0.0.1") && lines.contains("Port: \(mixedPort)")
     }
 
-    private func disableSysproxyIfOwned() {
+    @discardableResult
+    private func disableSysproxyIfOwned() -> Bool {
         let mixedPort = readMixedPortFromDisk()
-        for service in listActivePhysicalServices() {
-            let ownsAny = ["-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy"].contains {
-                ownsSysproxy(flag: $0, service: service, mixedPort: mixedPort)
-            }
-            guard ownsAny else { continue }
-            for flag in ["-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"] {
+        let services = listActivePhysicalServices()
+        var ok = !services.isEmpty
+        for service in services {
+            for kind in ["webproxy", "securewebproxy", "socksfirewallproxy"] {
+                let query = "-get" + kind
+                guard let owned = ownsSysproxy(flag: query, service: service, mixedPort: mixedPort)
+                else { ok = false; continue }
+                guard owned else { continue }
+                let flag = "-set" + kind + "state"
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
                 p.arguments = [flag, service, "off"]
-                try? p.run()
+                do { try p.run() } catch { ok = false; continue }
                 p.waitUntilExit()
+                if p.terminationStatus != 0 || ownsSysproxy(flag: query, service: service, mixedPort: mixedPort) != false {
+                    ok = false
+                }
             }
         }
+        return ok
     }
 
     // MARK: - Localhost HTTP & TCP Helpers
 
-    private func isPortOpen(_ port: UInt16) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let res = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        return res == 0
-    }
-
-    private func waitForPort(_ port: UInt16, timeoutSeconds: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
-            if isPortOpen(port) { return true }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        return false
-    }
-
     private func noProxySession() -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 4
+        cfg.timeoutIntervalForRequest = 15
         return URLSession(configuration: cfg)
     }
 
@@ -667,7 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 result = obj
             }
         }.resume()
-        _ = sem.wait(timeout: .now() + 5)
+        _ = sem.wait(timeout: .now() + (method == "GET" ? 5 : 16))
         return result
     }
 

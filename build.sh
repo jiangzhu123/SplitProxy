@@ -32,6 +32,7 @@ mkdir -p "$MACOS_DIR" "$RES_DIR/bin" "$RES_DIR/backend" "$RES_DIR/ui"
 
 cp -f "$ROOT/Resources/Info.plist" "$CONTENTS/Info.plist"
 cp -f "$ROOT/Resources/backend/server.py" "$RES_DIR/backend/server.py"
+cp -f "$ROOT/Resources/backend/splitproxy_selection.py" "$RES_DIR/backend/splitproxy_selection.py"
 cp -f "$ROOT/Resources/ui/index.html" "$RES_DIR/ui/index.html"
 cp -f "$MIHOMO_SRC" "$RES_DIR/bin/mihomo"
 chmod 755 "$RES_DIR/backend/server.py" "$RES_DIR/bin/mihomo"
@@ -53,6 +54,7 @@ fi
   -framework Cocoa \
   -framework WebKit \
   -framework ServiceManagement \
+  "$ROOT/Sources/ManagedServices.swift" \
   "$ROOT/Sources/main.swift" \
   -o "$MACOS_DIR/SplitProxy"
 

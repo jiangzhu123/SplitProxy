@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +25,8 @@
 #include <unistd.h>
 
 #define MAX_PATH_PREFIXES 512
-#define MAX_PROC_NAMES 256
+#define MAX_HELPERS 32
+#define MAX_RECENT 96
 #define MAX_HOT_PIDS 32
 #define MAX_ACTIVE_CONNS 4096
 #define SPLICE_BUF_SIZE 32768
@@ -41,26 +43,50 @@ typedef struct {
     char prefix[PATH_MAX];
     size_t len;
     char app_name[256];
+    char user[32], basic[128];
 } path_rule_t;
 
 typedef struct {
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    size_t rule;
+} helper_t;
+
+typedef struct {
+    char app[256], user[32], basic[128];
+    const char *reason;
+} decision_t;
+
+typedef struct {
+    time_t at;
+    char process[256], app[256], user[32];
+    const char *reason;
+    uint16_t port;
+} recent_t;
+
+typedef struct {
     uint16_t listen_port;
+    uint16_t cli_port;
+    bool enabled;
+    char password[64];
     bool allow_lan;
     uint16_t proxy_port;
     uint16_t default_port;
     routing_mode_t mode;
     path_rule_t path_prefixes[MAX_PATH_PREFIXES];
     size_t path_prefix_count;
-    char proc_names[MAX_PROC_NAMES][256];
-    size_t proc_name_count;
+    helper_t helpers[MAX_HELPERS];
+    size_t helper_count;
 } router_config_t;
 
 typedef struct {
     bool active;
+    int client_fd, upstream_fd;
     uint16_t upstream_port;
     char process[256];
+    char owner[PROC_PIDPATHINFO_MAXSIZE];
     char process_path[PROC_PIDPATHINFO_MAXSIZE];
-    char app[256];
+    char app[256], user[32];
+    const char *reason;
     bool matched;
 } active_conn_t;
 
@@ -88,10 +114,14 @@ static size_t g_hot_count = 0;
 
 static pthread_mutex_t g_conn_lock = PTHREAD_MUTEX_INITIALIZER;
 static active_conn_t g_conns[MAX_ACTIVE_CONNS];
-static int16_t g_port_to_slot[65536];
+static recent_t g_recent[MAX_RECENT];
+static size_t g_recent_cursor;
 
 static int g_v4_listen_fd = -1;
 static int g_v6_listen_fd = -1;
+static int g_cli_v4 = -1, g_cli_v6 = -1;
+static uint16_t g_bound_cli = 0;
+static uint64_t g_generation = 0;
 static int g_sock_fd = -1;
 static uint16_t g_bound_port = 0;
 static bool g_bound_allow_lan = false;
@@ -188,6 +218,7 @@ static void trim_line(char *s) {
 static void init_default_config(router_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->listen_port = 7897;
+    cfg->cli_port = 7898;
     cfg->allow_lan = false;
     cfg->proxy_port = 17897;
     cfg->default_port = 17898;
@@ -206,6 +237,7 @@ static int parse_config_file(const char *path, router_config_t *cfg, struct stat
 
     init_default_config(cfg);
     char line[PATH_MAX + 256];
+    char user[32] = {0}, basic[128] = {0};
     while (fgets(line, sizeof(line), fp) != NULL) {
         trim_line(line);
         if (line[0] == '\0' || line[0] == '#') {
@@ -226,6 +258,17 @@ static int parse_config_file(const char *path, router_config_t *cfg, struct stat
             if (p >= 1 && p <= 65535) {
                 cfg->listen_port = (uint16_t)p;
             }
+        } else if (strcmp(key, "cli_port") == 0) {
+            long p = strtol(val, NULL, 10);
+            if (p >= 1 && p <= 65535) cfg->cli_port = (uint16_t)p;
+        } else if (strcmp(key, "password") == 0) {
+            snprintf(cfg->password, sizeof(cfg->password), "%s", val);
+        } else if (strcmp(key, "user") == 0) {
+            strlcpy(user, val, sizeof(user));
+        } else if (strcmp(key, "basic") == 0) {
+            strlcpy(basic, val, sizeof(basic));
+        } else if (strcmp(key, "enabled") == 0) {
+            cfg->enabled = strcmp(val, "1") == 0;
         } else if (strcmp(key, "allow_lan") == 0) {
             cfg->allow_lan = (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0);
         } else if (strcmp(key, "proxy_port") == 0) {
@@ -254,13 +297,15 @@ static int parse_config_file(const char *path, router_config_t *cfg, struct stat
                 snprintf(rule->prefix, sizeof(rule->prefix), "%s", val);
                 rule->len = strlen(rule->prefix);
                 extract_app_name(rule->prefix, rule->app_name, sizeof(rule->app_name));
+                strlcpy(rule->user, user, sizeof(rule->user));
+                strlcpy(rule->basic, basic, sizeof(rule->basic));
                 cfg->path_prefix_count++;
             }
-        } else if (strcmp(key, "proc_name") == 0) {
-            if (val[0] != '\0' && cfg->proc_name_count < MAX_PROC_NAMES) {
-                snprintf(cfg->proc_names[cfg->proc_name_count], sizeof(cfg->proc_names[0]), "%s", val);
-                cfg->proc_name_count++;
-            }
+        } else if (strcmp(key, "helper_path") == 0 && *val && cfg->path_prefix_count &&
+                   cfg->helper_count < MAX_HELPERS) {
+            helper_t *h = &cfg->helpers[cfg->helper_count++];
+            h->rule = cfg->path_prefix_count - 1;
+            strlcpy(h->path, val, sizeof(h->path));
         }
     }
     fclose(fp);
@@ -363,73 +408,115 @@ static int bind_unix_sock(const char *path) {
     return fd;
 }
 
-static bool rebind_listeners_if_needed(uint16_t port, bool allow_lan) {
-    if (g_v4_listen_fd >= 0 && g_bound_port == port && g_bound_allow_lan == allow_lan) {
-        return true;
+static void close_listeners(void) {
+    int *fds[] = {&g_v4_listen_fd, &g_v6_listen_fd, &g_cli_v4, &g_cli_v6};
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
+        if (*fds[i] >= 0) close(*fds[i]);
+        *fds[i] = -1;
     }
+}
 
-    int old_v4 = g_v4_listen_fd;
-    int old_v6 = g_v6_listen_fd;
-    uint16_t old_port = g_bound_port;
-    bool old_lan = g_bound_allow_lan;
-
-    if (old_v4 >= 0) {
-        close(old_v4);
-        g_v4_listen_fd = -1;
-    }
-    if (old_v6 >= 0) {
-        close(old_v6);
-        g_v6_listen_fd = -1;
-    }
-
-    int new_v4 = bind_tcp_v4(port, allow_lan);
-    if (new_v4 < 0) {
-        fprintf(stderr, "splitproxy-router: failed to bind %s:%u: %s\n",
-                allow_lan ? "0.0.0.0" : "127.0.0.1", port, strerror(errno));
-        if (old_port > 0) {
-            g_v4_listen_fd = bind_tcp_v4(old_port, old_lan);
-            g_v6_listen_fd = bind_tcp_v6(old_port, old_lan);
-        }
+static bool bind_listeners(uint16_t port, uint16_t cli, bool lan) {
+    g_v4_listen_fd = bind_tcp_v4(port, lan);
+    g_cli_v4 = bind_tcp_v4(cli, lan);
+    if (g_v4_listen_fd < 0 || g_cli_v4 < 0) {
+        fprintf(stderr, "splitproxy-router: cannot bind %u and %u\n", port, cli);
+        close_listeners();
         return false;
     }
-
-    int new_v6 = bind_tcp_v6(port, allow_lan);
-    if (new_v6 < 0) {
-        fprintf(stderr, "splitproxy-router: warning: failed to bind IPv6 port %u (%s), continuing IPv4 only\n",
-                port, strerror(errno));
-    }
-
-    g_v4_listen_fd = new_v4;
-    g_v6_listen_fd = new_v6;
+    g_v6_listen_fd = bind_tcp_v6(port, lan);
+    g_cli_v6 = bind_tcp_v6(cli, lan);
     g_bound_port = port;
-    g_bound_allow_lan = allow_lan;
+    g_bound_cli = cli;
+    g_bound_allow_lan = lan;
     return true;
 }
 
-static bool reload_config(void) {
-    router_config_t *new_cfg = (router_config_t *)malloc(sizeof(router_config_t));
-    if (!new_cfg) {
-        return false;
+// Never infer ownership from a basename. Bundled executables belong to their
+// own app, known standalone helpers use exact paths, then the nearest .app parent.
+static decision_t classify(const router_config_t *cfg, const char *path, const char *owner) {
+    decision_t d = {.reason = "unknown"};
+    const bool bundled = strstr(path, ".app/") != NULL;
+    const char *bundle = bundled ? path : owner;
+    if (*bundle) extract_app_name(bundle, d.app, sizeof(d.app));
+    if (!cfg->enabled || cfg->mode == MODE_DIRECT) { d.reason = "direct"; return d; }
+    if (cfg->mode == MODE_GLOBAL) { d.reason = "global"; return d; }
+    if (!*path) return d;
+    const path_rule_t *rule = NULL;
+    if (!bundled) {
+        for (size_t i = 0; i < cfg->helper_count; ++i) {
+            if (strcmp(path, cfg->helpers[i].path) == 0) {
+                rule = &cfg->path_prefixes[cfg->helpers[i].rule];
+                d.reason = "helper";
+                break;
+            }
+        }
     }
-    struct stat st;
-    if (parse_config_file(g_config_path, new_cfg, &st) != 0) {
-        free(new_cfg);
-        return false;
+    if (!rule && *bundle) {
+        for (size_t i = 0; i < cfg->path_prefix_count; ++i) {
+            const path_rule_t *r = &cfg->path_prefixes[i];
+            if (r->len && !strncmp(bundle, r->prefix, r->len)) {
+                rule = r;
+                d.reason = bundled ? "bundle" : "parent";
+                break;
+            }
+        }
     }
+    if (rule) {
+        strlcpy(d.app, rule->app_name, sizeof(d.app));
+        strlcpy(d.user, rule->user, sizeof(d.user));
+        strlcpy(d.basic, rule->basic, sizeof(d.basic));
+    } else if (cfg->mode == MODE_SMART) d.reason = "smart";
+    else if (*bundle) d.reason = "unlisted";
+    return d;
+}
 
+// Called under the policy write lock. Only the worker closes descriptors.
+static void disconnect_changed_clients(const router_config_t *next) {
+    const bool list_only = memcmp(&g_cfg, next, offsetof(router_config_t, path_prefixes)) == 0;
+    pthread_mutex_lock(&g_conn_lock);
+    for (int i = 0; i < MAX_ACTIVE_CONNS; i++) {
+        active_conn_t *c = &g_conns[i];
+        if (!c->active) continue;
+        if (list_only) {
+            decision_t updated = classify(next, c->process_path, c->owner);
+            if (!strcmp(updated.user, c->user)) continue;
+        }
+        shutdown(g_conns[i].client_fd, SHUT_RDWR);
+        shutdown(g_conns[i].upstream_fd, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&g_conn_lock);
+}
+
+static bool reload_config(void) {
+    router_config_t *next = malloc(sizeof(*next));
+    struct stat st;
+    if (!next || parse_config_file(g_config_path, next, &st) != 0) {
+        free(next);
+        return false;
+    }
+    // Both public ports follow the same policy. A remote peer has no local app identity.
+    bool lan = next->enabled && next->allow_lan &&
+               (next->mode == MODE_GLOBAL || next->mode == MODE_SMART);
+    if (g_v4_listen_fd < 0 || g_bound_port != next->listen_port ||
+        g_bound_cli != next->cli_port || g_bound_allow_lan != lan) {
+        close_listeners();
+        if (!bind_listeners(next->listen_port, next->cli_port, lan)) {
+            if (g_bound_port) bind_listeners(g_bound_port, g_bound_cli, g_bound_allow_lan);
+            free(next);
+            return false;
+        }
+    }
     pthread_rwlock_wrlock(&g_cfg_lock);
-    memcpy(&g_cfg, new_cfg, sizeof(router_config_t));
+    if (memcmp(&g_cfg, next, sizeof(g_cfg)) != 0) {
+        ++g_generation;
+        disconnect_changed_clients(next);
+        memcpy(&g_cfg, next, sizeof(g_cfg));
+    }
     g_cfg_mtime = st.st_mtimespec;
     g_cfg_ino = st.st_ino;
-    uint16_t port = g_cfg.listen_port;
-    bool allow_lan = g_cfg.allow_lan;
     pthread_rwlock_unlock(&g_cfg_lock);
-
-    free(new_cfg);
-
-    if (!rebind_listeners_if_needed(port, allow_lan)) {
-        return false;
-    }
+    free(next);
     return true;
 }
 
@@ -551,8 +638,11 @@ static bool resolve_client_process(
     char *proc_path_out,
     size_t proc_path_sz,
     char *comm_out,
-    size_t comm_sz
+    size_t comm_sz,
+    char *owner_out,
+    size_t owner_sz
 ) {
+    owner_out[0] = '\0';
     proc_name_out[0] = '\0';
     proc_path_out[0] = '\0';
     comm_out[0] = '\0';
@@ -666,58 +756,22 @@ static bool resolve_client_process(
             snprintf(proc_name_out, proc_name_sz, "%s", comm_out);
         }
     }
-    return true;
-}
-
-static uint16_t decide_target_port(
-    const char *proc_name,
-    const char *proc_path,
-    const char *comm_name,
-    char *app_out,
-    size_t app_sz,
-    bool *matched_out
-) {
-    app_out[0] = '\0';
-    *matched_out = false;
-    const char *bn = base_name_of(proc_path);
-
-    pthread_rwlock_rdlock(&g_cfg_lock);
-    uint16_t proxy_port = g_cfg.proxy_port;
-    uint16_t default_port = g_cfg.default_port;
-    routing_mode_t mode = g_cfg.mode;
-
-    bool matched = false;
-    if (mode == MODE_WHITELIST || mode == MODE_SMART) {
-        if (proc_path[0] != '\0') {
-            for (size_t i = 0; i < g_cfg.path_prefix_count; i++) {
-                const path_rule_t *rule = &g_cfg.path_prefixes[i];
-                if (rule->len > 0 && strncmp(proc_path, rule->prefix, rule->len) == 0) {
-                    matched = true;
-                    snprintf(app_out, app_sz, "%s", rule->app_name);
-                    break;
-                }
-            }
-        }
-        if (!matched) {
-            for (size_t i = 0; i < g_cfg.proc_name_count; i++) {
-                const char *target = g_cfg.proc_names[i];
-                if ((proc_name[0] != '\0' && strcmp(proc_name, target) == 0) ||
-                    (*bn != '\0' && strcmp(bn, target) == 0) ||
-                    (comm_name[0] != '\0' && strcmp(comm_name, target) == 0)) {
-                    matched = true;
-                    extract_app_name(proc_path, app_out, app_sz);
-                    if (app_out[0] == '\0') {
-                        snprintf(app_out, app_sz, "%s", target);
-                    }
-                    break;
-                }
+    if (*proc_path_out && !strstr(proc_path_out, ".app/")) {
+        pid_t cursor = found_pid;
+        for (int depth = 0; depth < 12 && cursor > 1; depth++) {
+            struct proc_bsdinfo parent;
+            if (proc_pidinfo(cursor, PROC_PIDTBSDINFO, 0, &parent, sizeof(parent)) != (int)sizeof(parent))
+                break;
+            cursor = (pid_t)parent.pbi_ppid;
+            char owner[PROC_PIDPATHINFO_MAXSIZE] = {0};
+            if (cursor <= 1 || proc_pidpath(cursor, owner, sizeof(owner)) <= 0) break;
+            if (strstr(owner, ".app/")) {
+                strlcpy(owner_out, owner, owner_sz);
+                break;
             }
         }
     }
-    pthread_rwlock_unlock(&g_cfg_lock);
-
-    *matched_out = matched;
-    return matched ? proxy_port : default_port;
+    return *proc_path_out != 0;
 }
 
 static bool is_loopback_client(const struct sockaddr_storage *addr, bool is_v6) {
@@ -776,43 +830,48 @@ static int connect_upstream_loopback(uint16_t port, uint16_t *local_port_out) {
     return fd;
 }
 
-static void register_active_conn(
+static int register_active_conn(
+    int client_fd, int upstream_fd, uint64_t generation,
     uint16_t upstream_port,
     const char *proc_name,
     const char *proc_path,
-    const char *app_name,
-    bool matched
+    const char *owner,
+    const decision_t *d
 ) {
-    if (upstream_port == 0) {
-        return;
+    if (!upstream_port) return -1;
+    // A policy change during process lookup / connect must invalidate this worker.
+    pthread_rwlock_rdlock(&g_cfg_lock);
+    if (generation != g_generation) {
+        pthread_rwlock_unlock(&g_cfg_lock);
+        return -1;
     }
+    int slot = -1;
     pthread_mutex_lock(&g_conn_lock);
     for (int i = 0; i < MAX_ACTIVE_CONNS; i++) {
         if (!g_conns[i].active) {
+            slot = i;
             g_conns[i].active = true;
+            g_conns[i].client_fd = client_fd;
+            g_conns[i].upstream_fd = upstream_fd;
             g_conns[i].upstream_port = upstream_port;
             snprintf(g_conns[i].process, sizeof(g_conns[i].process), "%s", proc_name);
             snprintf(g_conns[i].process_path, sizeof(g_conns[i].process_path), "%s", proc_path);
-            snprintf(g_conns[i].app, sizeof(g_conns[i].app), "%s", app_name);
-            g_conns[i].matched = matched;
-            g_port_to_slot[upstream_port] = (int16_t)i;
+            strlcpy(g_conns[i].owner, owner, sizeof(g_conns[i].owner));
+            strlcpy(g_conns[i].app, d->app, sizeof(g_conns[i].app));
+            strlcpy(g_conns[i].user, d->user, sizeof(g_conns[i].user));
+            g_conns[i].matched = *d->user != 0;
+            g_conns[i].reason = d->reason;
             break;
         }
     }
     pthread_mutex_unlock(&g_conn_lock);
+    pthread_rwlock_unlock(&g_cfg_lock);
+    return slot;
 }
 
-static void unregister_active_conn(uint16_t upstream_port) {
-    if (upstream_port == 0) {
-        return;
-    }
+static void unregister_active_conn(int slot) {
     pthread_mutex_lock(&g_conn_lock);
-    int16_t slot = g_port_to_slot[upstream_port];
-    if (slot >= 0 && slot < MAX_ACTIVE_CONNS &&
-        g_conns[slot].active && g_conns[slot].upstream_port == upstream_port) {
-        g_conns[slot].active = false;
-        g_port_to_slot[upstream_port] = -1;
-    }
+    g_conns[slot].active = false;
     pthread_mutex_unlock(&g_conn_lock);
 }
 
@@ -999,6 +1058,73 @@ static void splice_bidirectional(int client_fd, int upstream_fd) {
     }
 }
 
+static bool write_all(int fd, const char *buf, size_t len);
+
+static int read_part(int fd, void *buf, size_t size) {
+    struct pollfd pfd = {fd, POLLIN, 0};
+    while (true) {
+        if (poll(&pfd, 1, 15000) <= 0) return -1;
+        ssize_t n = read(fd, buf, size);
+        if (n < 0 && errno == EINTR) continue;
+        return (int)n;
+    }
+}
+
+static bool read_exact(int fd, unsigned char *buf, size_t size) {
+    while (size) {
+        int n = read_part(fd, buf, size);
+        if (n <= 0) return false;
+        buf += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
+// Only the local router can authenticate an opted-in request on the private
+// listener. Client-facing HTTP CONNECT and SOCKS5 remain unauthenticated.
+static bool authenticate_upstream(int client, int upstream, const decision_t *d, const char *password) {
+    const char *basic = d->basic;
+    unsigned char first;
+    if (!*password || !*basic || !read_exact(client, &first, 1)) return false;
+    if (first == 5) {
+        unsigned char count, methods[255], response[2];
+        if (!read_exact(client, &count, 1) || !count ||
+            !read_exact(client, methods, count) || !memchr(methods, 0, count))
+            return false;
+        if (!write_all(upstream, "\x05\x01\x02", 3) ||
+            !read_exact(upstream, response, 2) || response[0] != 5 || response[1] != 2)
+            return false;
+        char login[3 + sizeof(d->user) + 64];
+        size_t u = strlen(d->user), p = strlen(password);
+        if (!u || !p || p >= 64) return false;
+        login[0] = 1;
+        login[1] = (char)u;
+        memcpy(login + 2, d->user, u);
+        login[2 + u] = (char)p;
+        memcpy(login + 3 + u, password, p);
+        return write_all(upstream, login, 3 + u + p) &&
+               read_exact(upstream, response, 2) && response[0] == 1 && !response[1] &&
+               write_all(client, "\x05\x00", 2);
+    }
+
+    if (first < 'A' || first > 'Z') return false;
+    char buf[16384], header[192];
+    buf[0] = (char)first;
+    size_t used = 1;
+    while (used < sizeof(buf)) {
+        int n = read_part(client, buf + used, sizeof(buf) - used);
+        if (n <= 0) return false;
+        char *lf = memchr(buf + used, '\n', (size_t)n);
+        used += (size_t)n;
+        if (!lf) continue;
+        size_t len = (size_t)(lf + 1 - buf);
+        int hlen = snprintf(header, sizeof(header), "Proxy-Authorization: Basic %s\r\n", basic);
+        return write_all(upstream, buf, len) && write_all(upstream, header, (size_t)hlen) &&
+               write_all(upstream, buf + len, used - len);
+    }
+    return false;
+}
+
 static void *conn_worker(void *arg) {
     conn_job_t job = *(conn_job_t *)arg;
     free(arg);
@@ -1011,31 +1137,38 @@ static void *conn_worker(void *arg) {
     char proc_name[256] = {0};
     char proc_path[PROC_PIDPATHINFO_MAXSIZE] = {0};
     char comm_name[256] = {0};
-    char app_name[256] = {0};
-    bool matched = false;
-    uint16_t target_port = 0;
+    char owner[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    char password[64];
+    const bool local = is_loopback_client(&job.client_addr, job.is_v6);
+    if (local) {
+        // A newly accepted socket can precede its first libproc snapshot.
+        for (int trial = 0; trial < 3; ++trial) {
+            if (trial) usleep(trial * 2500);
+            if (resolve_client_process(&job.client_addr, job.server_port, job.is_v6,
+                    proc_name, sizeof(proc_name), proc_path, sizeof(proc_path),
+                    comm_name, sizeof(comm_name), owner, sizeof(owner))) break;
+        }
+    } else strlcpy(proc_name, "LAN", sizeof(proc_name));
 
-    if (is_loopback_client(&job.client_addr, job.is_v6)) {
-        (void)resolve_client_process(
-            &job.client_addr,
-            job.server_port,
-            job.is_v6,
-            proc_name,
-            sizeof(proc_name),
-            proc_path,
-            sizeof(proc_path),
-            comm_name,
-            sizeof(comm_name)
-        );
-        target_port = decide_target_port(
-            proc_name, proc_path, comm_name, app_name, sizeof(app_name), &matched
-        );
-    } else {
-        pthread_rwlock_rdlock(&g_cfg_lock);
-        target_port = g_cfg.default_port;
-        pthread_rwlock_unlock(&g_cfg_lock);
-        snprintf(proc_name, sizeof(proc_name), "LAN");
-    }
+    pthread_rwlock_rdlock(&g_cfg_lock);
+    uint64_t generation = g_generation;
+    decision_t d = classify(&g_cfg, proc_path, owner);
+    bool matched = *d.user != 0;
+    uint16_t target_port = matched ? g_cfg.proxy_port : g_cfg.default_port;
+    strlcpy(password, g_cfg.password, sizeof(password));
+    pthread_rwlock_unlock(&g_cfg_lock);
+
+    // Bounded history includes lookups that never become a live connection.
+    // No URLs, target addresses, headers or credentials are retained.
+    pthread_mutex_lock(&g_conn_lock);
+    recent_t *event = &g_recent[g_recent_cursor++ % MAX_RECENT];
+    event->at = time(NULL);
+    event->port = job.server_port;
+    event->reason = d.reason;
+    strlcpy(event->process, proc_name, sizeof(event->process));
+    strlcpy(event->app, d.app, sizeof(event->app));
+    strlcpy(event->user, d.user, sizeof(event->user));
+    pthread_mutex_unlock(&g_conn_lock);
 
     uint16_t upstream_local_port = 0;
     int upstream_fd = connect_upstream_loopback(target_port, &upstream_local_port);
@@ -1044,13 +1177,13 @@ static void *conn_worker(void *arg) {
         return NULL;
     }
 
-    if (proc_name[0] != '\0' || proc_path[0] != '\0') {
-        register_active_conn(upstream_local_port, proc_name, proc_path, app_name, matched);
+    int slot = register_active_conn(job.client_fd, upstream_fd, generation, upstream_local_port,
+                                    proc_name, proc_path, owner, &d);
+    if (slot >= 0) {
+        if (!matched || authenticate_upstream(job.client_fd, upstream_fd, &d, password))
+            splice_bidirectional(job.client_fd, upstream_fd);
+        unregister_active_conn(slot);
     }
-
-    splice_bidirectional(job.client_fd, upstream_fd);
-
-    unregister_active_conn(upstream_local_port);
     close(upstream_fd);
     close(job.client_fd);
     return NULL;
@@ -1195,6 +1328,26 @@ static void handle_control_client(int cfd) {
         } else {
             (void)write_all(cfd, "ERR\n", 4);
         }
+    } else if (strcmp(req, "RECENT") == 0) {
+        strbuf_t sb = {NULL, 0, 0};
+        sb_append_cstr(&sb, "[");
+        pthread_mutex_lock(&g_conn_lock);
+        for (size_t i = 0; i < MAX_RECENT && i < g_recent_cursor; ++i) {
+            recent_t *r = &g_recent[(g_recent_cursor - i - 1) % MAX_RECENT];
+            char meta[112];
+            snprintf(meta, sizeof(meta), "%s{\"time\":%lld,\"port\":%u,\"reason\":\"%s\",\"app\":",
+                     i ? "," : "", (long long)r->at, r->port, r->reason);
+            sb_append_cstr(&sb, meta);
+            sb_append_json_str(&sb, r->app);
+            sb_append_cstr(&sb, ",\"process\":");
+            sb_append_json_str(&sb, r->process);
+            sb_append_cstr(&sb, ",\"route\":");
+            sb_append_json_str(&sb, r->user);
+            sb_append_cstr(&sb, "}");
+        }
+        pthread_mutex_unlock(&g_conn_lock);
+        sb_append_cstr(&sb, "]\n");
+        if (sb.data) { (void)write_all(cfd, sb.data, sb.len); free(sb.data); }
     } else if (strcmp(req, "CONNS") == 0) {
         strbuf_t sb = {NULL, 0, 0};
         sb_append_cstr(&sb, "{");
@@ -1218,6 +1371,10 @@ static void handle_control_client(int cfd) {
             sb_append_json_str(&sb, g_conns[i].process_path);
             sb_append_cstr(&sb, ",\"app\":");
             sb_append_json_str(&sb, g_conns[i].app);
+            sb_append_cstr(&sb, ",\"reason\":");
+            sb_append_json_str(&sb, g_conns[i].reason);
+            sb_append_cstr(&sb, ",\"route\":");
+            sb_append_json_str(&sb, g_conns[i].user);
             sb_append_cstr(&sb, ",\"matched\":");
             sb_append_cstr(&sb, g_conns[i].matched ? "true}" : "false}");
         }
@@ -1279,9 +1436,6 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa_hup, NULL);
 
     raise_nofile_if_low();
-    for (int i = 0; i < 65536; i++) {
-        g_port_to_slot[i] = -1;
-    }
     init_default_config(&g_cfg);
 
     if (!reload_config()) {
@@ -1293,8 +1447,7 @@ int main(int argc, char **argv) {
     if (g_sock_fd < 0) {
         fprintf(stderr, "splitproxy-router: failed to bind unix socket %s: %s\n",
                 g_sock_path, strerror(errno));
-        if (g_v4_listen_fd >= 0) close(g_v4_listen_fd);
-        if (g_v6_listen_fd >= 0) close(g_v6_listen_fd);
+        close_listeners();
         return 1;
     }
 
@@ -1310,50 +1463,21 @@ int main(int argc, char **argv) {
             check_config_mtime_and_reload();
         }
 
-        struct pollfd pfds[3];
-        nfds_t nfds = 0;
-        int idx_v4 = -1, idx_v6 = -1, idx_sock = -1;
-
-        if (g_v4_listen_fd >= 0) {
-            idx_v4 = (int)nfds;
-            pfds[nfds].fd = g_v4_listen_fd;
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            nfds++;
-        }
-        if (g_v6_listen_fd >= 0) {
-            idx_v6 = (int)nfds;
-            pfds[nfds].fd = g_v6_listen_fd;
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            nfds++;
-        }
-        if (g_sock_fd >= 0) {
-            idx_sock = (int)nfds;
-            pfds[nfds].fd = g_sock_fd;
-            pfds[nfds].events = POLLIN;
-            pfds[nfds].revents = 0;
-            nfds++;
-        }
-
-        int prc = poll(pfds, nfds, 250);
+        struct pollfd pfds[] = {
+            {g_v4_listen_fd, POLLIN, 0}, {g_v6_listen_fd, POLLIN, 0},
+            {g_cli_v4, POLLIN, 0}, {g_cli_v6, POLLIN, 0},
+            {g_sock_fd, POLLIN, 0},
+        };
+        int prc = poll(pfds, sizeof(pfds) / sizeof(pfds[0]), 250);
         if (prc < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+            if (errno == EINTR) continue;
             break;
         }
-        if (prc == 0) {
-            continue;
+        for (int i = 0; i < 4; ++i) {
+            if (pfds[i].revents & POLLIN)
+                accept_all_tcp(pfds[i].fd, i < 2 ? g_bound_port : g_bound_cli, i % 2);
         }
-
-        if (idx_v4 >= 0 && (pfds[idx_v4].revents & POLLIN)) {
-            accept_all_tcp(g_v4_listen_fd, g_bound_port, false);
-        }
-        if (idx_v6 >= 0 && (pfds[idx_v6].revents & POLLIN)) {
-            accept_all_tcp(g_v6_listen_fd, g_bound_port, true);
-        }
-        if (idx_sock >= 0 && (pfds[idx_sock].revents & POLLIN)) {
+        if (pfds[4].revents & POLLIN) {
             for (;;) {
                 int cfd = accept(g_sock_fd, NULL, NULL);
                 if (cfd < 0) {
@@ -1367,8 +1491,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (g_v4_listen_fd >= 0) close(g_v4_listen_fd);
-    if (g_v6_listen_fd >= 0) close(g_v6_listen_fd);
+    close_listeners();
     if (g_sock_fd >= 0) close(g_sock_fd);
     unlink(g_sock_path);
     return 0;
