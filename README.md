@@ -20,6 +20,21 @@
 
 ---
 
+## 应用自动更新（1.4.0）
+
+1. 1.3.1 及更早版本需要先安装一次带更新器的正式版。应用放在 `/Applications/SplitProxy.app` 后，从下次启动开始默认检查更新。关闭主窗口仍会保留后台代理。
+2. 在「SplitProxy」菜单或菜单栏图标中选择「检查更新…」可手动检查。勾选「自动更新 SplitProxy」后，启动约 45 秒检查一次，随后每 6 小时检查。关闭开关会取消已排队的安装。「偏好设置」中的订阅自动更新单独运行。
+3. 只检查私有仓库 `jiangzhu123/SplitProxy` 的最新正式 Release。需要本机已登录并有仓库读取权限的 GitHub CLI，支持 `~/.local/bin/gh`、`/opt/homebrew/bin/gh` 和 `/usr/local/bin/gh`。检查失败可用 `gh auth status --hostname github.com` 核实登录。应用通过 gh 下载，令牌不会写入项目或安装包。
+4. 新版本下载并验签后，菜单会显示待安装版本。可点击该项取消本次安装。正常退出（⌘Q）时停止代理服务，重新验签并检查应用标识、构建号、系统要求、内置公钥及应用签名，然后整体替换。更新器不会强制重启，用户下次打开时运行新版。网络或验证失败会保留原版，中途手动换过应用也不会覆盖。
+5. 旧应用保存在 `~/Library/Application Support/SplitProxy/Backups/before-update-*/SplitProxy.app`。订阅、设置和白名单仍由原目录管理。需要回退时，先关闭自动更新并退出，再用备份替换应用。
+
+### 发布后续版本
+
+- 同时递增 `Resources/Info.plist` 中的三段式版本号和整数构建号。完成测试后，提交并推送到私有仓库的 `main`。单独推送代码不会触发应用更新。
+- 在原发布 Mac 上运行 `./release.sh` 可在 `dist/` 生成 DMG、ZIP 和独立签名，运行 `./release.sh --publish` 会打包并发布正式版。脚本会检查仓库可见性、远端提交、版本顺序、应用签名和模拟升级结果。客户端仅下载 ZIP 和对应的 `.zip.sig` 文件。
+- 发布工具使用本机钥匙串的 `com.splitproxy.macos.release-signing` 条目进行 Ed25519 签名，工程只保存 `Resources/UpdatePublicKey`。请保留原钥匙串。切勿把私钥或 GitHub 令牌提交到仓库。私钥丢失时，需在可信 Mac 上更换发版密钥并手动重新安装带新公钥的首版。
+- 这是个人 Mac 私有更新流程，应用继续使用本地签名，未做 Apple Developer ID 签名和公证。
+
 ## 故障恢复、手动测速与日志上限（1.3.1）
 
 1. 主程序运行时，代理内核、应用分流服务或管理后台意外退出，会单独重启退出的服务。三个服务共用每分钟 3 次的恢复额度，间隔依次为 0.25、1、3 秒。超过额度时停止服务，尝试关闭仍指向本机 SplitProxy 端口的系统代理并提示检查。管理后台恢复时会核对已保存的开关和 macOS 当前代理，不会重新接管其他客户端的代理。本机制仅处理子进程退出，主程序被强制结束或服务无响应时无法自动恢复。
@@ -33,6 +48,8 @@
 /usr/bin/python3 -B -m unittest discover -s tests -q
 /usr/bin/swiftc Sources/ManagedServices.swift tests/managed_services.swift -o build/services-test
 ./build/services-test
+/usr/bin/swiftc Sources/AppUpdateEngine.swift tests/app_updates.swift -o build/update-tests
+./build/update-tests
 /usr/bin/swiftc -framework WebKit -framework Cocoa tests/panel_smoke.swift -o build/panel-smoke
 ./build/panel-smoke
 /usr/bin/python3 -B tests/loopback_smoke.py

@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var currentMixedPort: Int = 7897
     private var currentCliPort: Int = 7898
 
+    private lazy var updates = AppUpdateController(backups: dataDir.appendingPathComponent("Backups"))
     private var services: ManagedServices?
     private var shuttingDown = false
     private var proxyStore: SCDynamicStore?
@@ -83,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             showFatalAlert(title: "未能恢复系统代理", message: "请检查代理端口和当前网络，在主窗口中重新开启。")
         }
         observeSystemProxy()
+        updates.start()
 
         webView.load(URLRequest(url: panelURL))
         showMainWindow()
@@ -118,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        let normalExit = !shuttingDown
         shuttingDown = true
         reconcileWork?.cancel()
         if let store = proxyStore { SCDynamicStoreSetDispatchQueue(store, nil) }
@@ -125,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         services.stop()
         disableSysproxyIfOwned()
         try? FileManager.default.removeItem(at: dataDir.appendingPathComponent("router.sock"))
+        updates.finish(normalExit: normalExit)
     }
 
     // MARK: - Window & Menu Setup
@@ -136,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 SplitProxy", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        updates.addItems(to: appMenu)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "偏好设置…", action: #selector(openSettingsAction), keyEquivalent: ",")
         appMenu.addItem(.separator())
@@ -217,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         launchAtLoginMenuItem = NSMenuItem(title: "登录时启动", action: #selector(toggleLaunchAtLoginAction), keyEquivalent: "")
         statusMenu.addItem(launchAtLoginMenuItem)
+        updates.addItems(to: statusMenu)
         statusMenu.addItem(withTitle: "帮助文档", action: #selector(openHelpAction), keyEquivalent: "")
         statusMenu.addItem(.separator())
         statusMenu.addItem(withTitle: "退出 SplitProxy", action: #selector(quitAppAction), keyEquivalent: "")
